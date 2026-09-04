@@ -56,6 +56,22 @@ def test_legacy_single_object_output_still_parses():
     assert [(d.doc_key, d.page) for d in dets] == [("gosi certificate", 1)]
 
 
+def test_identifier_of_the_wrong_shape_is_not_stored():
+    # VRM-900001: the award letter prints no CR; the reader filed the postal
+    # code (11437) as cr_number. A 5-digit number is not a CR number.
+    raw = {"documents": [{"doc_key": "award letter", "page": 1, "fields": {
+        "vendor_name_ar": "شركة الواحة للمقاولات", "cr_number": "11437", "reference_no": "2611903"}}]}
+    [det] = entries_from_raw(raw, "award.pdf")
+    assert "cr_number" not in det.fields
+    assert det.fields["reference_no"] == "2611903"
+    # the real thing, in either digit script, stays; a 14-digit "VAT number" goes
+    raw = {"documents": [{"doc_key": "commercial registration", "page": 1, "fields": {
+        "cr_number": "١٠١٠٢٠٤٦٣١", "vat_number": "31012239350003"}}]}
+    [det] = entries_from_raw(raw, "cr.pdf")
+    assert det.fields["cr_number"] == "١٠١٠٢٠٤٦٣١"
+    assert "vat_number" not in det.fields
+
+
 def test_nothing_recognized_parses_to_empty():
     assert entries_from_raw({"documents": [{"doc_key": "other", "page": 1}]}, "x.pdf") == []
     assert entries_from_raw({"doc_key": "other"}, "x.pdf") == []

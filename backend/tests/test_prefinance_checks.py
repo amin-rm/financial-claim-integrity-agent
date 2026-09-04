@@ -239,6 +239,29 @@ def test_findings_name_the_file_and_page_of_each_document():
     assert len(ident.evidence["vendor_file"]) == 2
 
 
+def test_malformed_identifier_never_accuses_a_second_establishment():
+    # VRM-900001: a postal code filed as the award letter's CR number must not
+    # turn "one vendor identity" red — only the format warning points at it.
+    cr = DetectedAttachment(file_name="cr.pdf", doc_key="commercial registration", page=2, fields={"cr_number": "1010204631"})
+    zakat = DetectedAttachment(file_name="zakat.pdf", doc_key="zakat certificate", page=1, fields={"cr_number": "1010204631"})
+    award = DetectedAttachment(file_name="award.pdf", doc_key="award letter", page=1, fields={"cr_number": "11437"})
+    claim = _claim([award, cr, zakat])
+    ident = CHECKS["attachment_identity_consistent"](claim, {})
+    assert ident.ok is True
+    assert [r["file"] for r in ident.evidence["vendor_file"]] == ["cr.pdf", "zakat.pdf"]
+    fmt = CHECKS["attachment_id_formats"](claim, {})
+    assert fmt.ok is False
+    assert "award.pdf p. 1: CR number '11437'" in fmt.detail_en
+
+
+def test_cr_certificate_without_a_readable_cr_warns():
+    cr = DetectedAttachment(file_name="cr.pdf", doc_key="commercial registration", page=1, fields={"vendor_name_ar": "شركة"})
+    out = CHECKS["attachment_id_formats"](_claim([cr]), {})
+    assert out.ok is False
+    assert "Commercial registration — cr.pdf p. 1: no 10-digit CR number could be read" in out.detail_en
+    assert CHECKS["attachment_identity_consistent"](_claim([cr]), {}).ok is None
+
+
 def test_identified_document_label_carries_its_type_and_file():
     det = DetectedAttachment(file_name="zakat.pdf", doc_key="zakat certificate", page=1, fields={"expiry_date": "2026-04-30"})
     out = CHECKS["attachment_certificates_valid"](_claim([det], claim_date="2026-06-01"), {})

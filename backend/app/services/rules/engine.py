@@ -1092,14 +1092,33 @@ def _digits(value: str) -> str:
     return re.sub(r"\D", "", (value or "").translate(_AR_DIGITS_RULES))
 
 
+def _cr_ok(value: str) -> bool:
+    return len(_digits(value)) == 10
+
+
+def _vat_ok(value: str) -> bool:
+    return zatca_qr.vat_number_ok(_digits(value))
+
+
+# Only an identifier of the official shape enters a cross-document
+# comparison: a "CR number" of five digits is a postal code the reader filed
+# in the wrong slot — a reading problem for identifier_format to point at,
+# never evidence of a second establishment.
+_ID_OK = {"cr_number": _cr_ok, "vat_number": _vat_ok}
+
+
+def _well_formed_ids(a: DetectedAttachment, keys: tuple[str, ...]) -> dict[str, str]:
+    return {k: a.fields[k] for k in keys if a.fields.get(k) and _ID_OK[k](a.fields[k])}
+
+
 @check("attachment_identity_consistent")
 def attachment_identity_consistent(claim: Claim, params: dict) -> CheckOutcome:
     """Every CR / VAT number printed across the vendor-file documents must be
     ONE number: a certificate carrying a different registration belongs to a
     different establishment — wrongly filed, or wrongly read."""
     ids = ("cr_number", "vat_number")
-    printed = [a for a in claim.documents.detected_attachments if any(a.fields.get(k) for k in ids)]
-    evidence: dict = {"vendor_file": [_doc_entry(a, **{k: a.fields[k] for k in ids if a.fields.get(k)}) for a in printed]}
+    printed = [(a, ok) for a in claim.documents.detected_attachments if (ok := _well_formed_ids(a, ids))]
+    evidence: dict = {"vendor_file": [_doc_entry(a, **ok) for a, ok in printed]}
     problems_en: list[str] = []
     problems_ar: list[str] = []
     compared = False
@@ -1107,7 +1126,7 @@ def attachment_identity_consistent(claim: Claim, params: dict) -> CheckOutcome:
         ("cr_number", "CR number", "رقم السجل التجاري"),
         ("vat_number", "VAT number", "الرقم الضريبي"),
     ):
-        vals = [(a, a.fields[fkey]) for a in printed if a.fields.get(fkey)]
+        vals = [(a, ok[fkey]) for a, ok in printed if fkey in ok]
         if len(vals) < 2:
             continue
         compared = True
@@ -1137,7 +1156,7 @@ def attachment_vat_matches_invoice(claim: Claim, params: dict) -> CheckOutcome:
     on the tax invoice — the biller must be the establishment in the vendor
     file (the invoice face itself is QR-cross-checked at intake)."""
     inv = claim.documents.invoice
-    vals = [(a, a.fields["vat_number"]) for a in claim.documents.detected_attachments if a.fields.get("vat_number")]
+    vals = [(a, a.fields["vat_number"]) for a in claim.documents.detected_attachments if _well_formed_ids(a, ("vat_number",))]
     if inv is None or not inv.seller_vat_number or not vals:
         return CheckOutcome(
             ok=None,
@@ -1222,7 +1241,9 @@ def attachment_id_formats(claim: Claim, params: dict) -> CheckOutcome:
     """A CR number that is not 10 digits, or a VAT number that is not a valid
     15-digit ZATCA number, is most likely a misread — a digit dropped or
     invented somewhere between the page and the record. Warn and point at the
-    document rather than let a falsely attributed number stand."""
+    document rather than let a falsely attributed number stand. The CR
+    certificate is the one document whose point IS the CR number: none read
+    from it (the reader dropped a malformed one) is the same warning."""
     problems_en: list[str] = []
     problems_ar: list[str] = []
     docs: list[dict] = []
@@ -1233,14 +1254,18 @@ def attachment_id_formats(claim: Claim, params: dict) -> CheckOutcome:
         cr = a.fields.get("cr_number", "")
         if cr:
             seen = True
-            if len(_digits(cr)) != 10:
+            if not _cr_ok(cr):
                 problems_en.append(f"{en}: CR number '{cr}' is not a 10-digit registration number")
                 problems_ar.append(f"{ar}: رقم السجل التجاري '{cr}' ليس رقم سجل من 10 أرقام")
                 bad["cr_number"] = cr
+        elif a.doc_key == "commercial registration":
+            seen = True
+            problems_en.append(f"{en}: no 10-digit CR number could be read")
+            problems_ar.append(f"{ar}: لم يُقرأ منه رقم سجل تجاري من 10 أرقام")
         vat = a.fields.get("vat_number", "")
         if vat:
             seen = True
-            if not zatca_qr.vat_number_ok(_digits(vat)):
+            if not _vat_ok(vat):
                 problems_en.append(f"{en}: VAT number '{vat}' is not a valid 15-digit ZATCA number")
                 problems_ar.append(f"{ar}: الرقم الضريبي '{vat}' ليس رقماً ضريبياً نظامياً من 15 رقماً")
                 bad["vat_number"] = vat

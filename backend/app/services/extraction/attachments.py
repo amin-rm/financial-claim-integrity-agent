@@ -45,6 +45,39 @@ ATTACHMENT_TYPES: dict[str, tuple[str, str, list[str]]] = {
 
 FIELD_KEYS = ["vendor_name_ar", "cr_number", "vat_number", "reference_no", "issue_date", "expiry_date"]
 
+_AR_DIGITS = str.maketrans("٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹", "01234567890123456789")
+
+
+def _digits(value: str) -> str:
+    return re.sub(r"\D", "", (value or "").translate(_AR_DIGITS))
+
+
+def cr_number_ok(value: str) -> bool:
+    """A Ministry of Commerce registration number is 10 digits — nothing else is one."""
+    return len(_digits(value)) == 10
+
+
+def plausible_identity_fields(fields: dict[str, str], *, file_name: str = "") -> dict[str, str]:
+    """Drop what cannot be the identifier it was filed under. A schema-wide
+    read fills every slot it can: on an award letter that prints no CR at
+    all it returned the postal code (11437) as cr_number, and the identity
+    cross-check then accused the vendor of being "a different establishment".
+    A CR number is 10 digits and a ZATCA VAT number 15 starting and ending
+    in 3; a value of another shape is another number. A falsely attributed
+    identifier is worse than a missing one."""
+    from app.services.validators import zatca_qr
+
+    out = dict(fields)
+    for key, ok, shape in (
+        ("cr_number", cr_number_ok, "10-digit CR number"),
+        ("vat_number", lambda v: zatca_qr.vat_number_ok(_digits(v)), "15-digit VAT number"),
+    ):
+        value = out.get(key)
+        if value and not ok(value):
+            logger.info("attachment read: dropped %s %r on %s — not a %s", key, value, file_name, shape)
+            del out[key]
+    return out
+
 # Formats are NOT stable: Saudi certificates are redesigned almost every
 # year, and vendors file decades-old ones alongside current ones — so both
 # prompts teach identification by issuer + content, never by layout.
@@ -60,6 +93,12 @@ or unclear format is still the document it says it is.
   NOT a chamber of commerce (الغرفة التجارية) membership, a VAT registration,
   or a municipal licence — another certificate printing a CR number does not
   become the CR.
+- cr_number = ONLY the 10-digit رقم السجل التجاري. A postal code (الرمز
+  البريدي, 5 digits), a P.O. box (ص.ب), a phone number, a tender / PO / RFQ
+  number, an outgoing-letter number (صادر) or a certificate number is NEVER
+  it. Award letters and commencement minutes usually print no CR at all —
+  leave cr_number empty rather than fill it with another number.
+  vat_number = ONLY the 15-digit الرقم الضريبي (starts with 3).
 - العقد = contract; جدول الكميات = boq; خطاب الترسية / إشعار الترسية = award
   letter; محضر البدء بالأعمال / محضر تسليم الموقع = work commencement; شهادة
   الزكاة والدخل = zakat certificate; شهادة التأمينات الاجتماعية (GOSI) = gosi
@@ -201,7 +240,9 @@ def entries_from_raw(raw: Any, file_name: str) -> list[DetectedAttachment]:
         key = str(d.get("doc_key") or "")
         if key not in ATTACHMENT_TYPES or key in seen:
             continue
-        fields = {k: str(v) for k, v in (d.get("fields") or {}).items() if k in FIELD_KEYS and v}
+        fields = plausible_identity_fields(
+            {k: str(v) for k, v in (d.get("fields") or {}).items() if k in FIELD_KEYS and v}, file_name=file_name
+        )
         try:
             page = int(d.get("page") or 0)
         except (TypeError, ValueError):
@@ -326,6 +367,7 @@ def classify_attachments(markdown_by_file: list[tuple[str, str]]) -> list[Detect
             fields = {k: str(v) for k, v in (entry.get("fields") or {}).items() if k in FIELD_KEYS and v}
             key = entry.get("doc_key", "other")
             name = str(entry.get("file_name", ""))
+            fields = plausible_identity_fields(fields, file_name=name)
             if key not in ATTACHMENT_TYPES:
                 key = heuristic_doc_key(name)  # model said "other"/unknown — let the filename try
             det = DetectedAttachment(file_name=name, doc_key=key, fields=fields)
