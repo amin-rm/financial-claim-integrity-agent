@@ -22,7 +22,7 @@ from typing import Callable
 
 import yaml
 
-from app.domain.models import PenaltyTerm, Claim, ClaimType, ContractKind, Finding, GateRun, RuleSource, Severity
+from app.domain.models import PenaltyTerm, Claim, ClaimType, ContractKind, DetectedAttachment, Finding, GateRun, RuleSource, Severity
 from app.services.validators import zatca_qr
 
 RULEPACK_DIR = Path(__file__).parent / "rulepacks"
@@ -1055,12 +1055,23 @@ def vat_treatment_declared(claim: Claim, params: dict) -> CheckOutcome:
 # document does not print the value.
 
 
-def _att_label(doc_key: str) -> tuple[str, str]:
-    """(label_en, label_ar) for a detected-attachment doc key."""
+def _att_label(a: DetectedAttachment) -> tuple[str, str]:
+    """(label_en, label_ar) naming a detected document the way the reviewer
+    can find it: its type when identified, and always the uploaded file and
+    the page the fields were read from — "other: 3000…" points nowhere."""
     from app.services.extraction.attachments import ATTACHMENT_TYPES
 
-    en, ar, _ = ATTACHMENT_TYPES.get(doc_key, (doc_key or "document", doc_key or "مستند", []))
-    return en, ar
+    en, ar, _ = ATTACHMENT_TYPES.get(a.doc_key, ("", "", []))
+    where_en = f"{a.file_name} p. {a.page}" if a.page else a.file_name
+    where_ar = f"{a.file_name} ص {a.page}" if a.page else a.file_name
+    return (f"{en} — {where_en}" if en else where_en, f"{ar} — {where_ar}" if ar else where_ar)
+
+
+def _doc_entry(a: DetectedAttachment, **values: str) -> dict:
+    """One evidence row per vendor-file document: the values read, with the
+    file and page they were read from — the UI turns those into a locate
+    button, and two documents of the same kind never overwrite each other."""
+    return {"document": a.doc_key, "file": a.file_name, "page": a.page, **values}
 
 
 _AR_NAME_MARKS = re.compile(r"[ـً-ْٰ]")  # tatweel, harakat
@@ -1086,8 +1097,9 @@ def attachment_identity_consistent(claim: Claim, params: dict) -> CheckOutcome:
     """Every CR / VAT number printed across the vendor-file documents must be
     ONE number: a certificate carrying a different registration belongs to a
     different establishment — wrongly filed, or wrongly read."""
-    dets = claim.documents.detected_attachments
-    evidence: dict = {}
+    ids = ("cr_number", "vat_number")
+    printed = [a for a in claim.documents.detected_attachments if any(a.fields.get(k) for k in ids)]
+    evidence: dict = {"vendor_file": [_doc_entry(a, **{k: a.fields[k] for k in ids if a.fields.get(k)}) for a in printed]}
     problems_en: list[str] = []
     problems_ar: list[str] = []
     compared = False
@@ -1095,16 +1107,13 @@ def attachment_identity_consistent(claim: Claim, params: dict) -> CheckOutcome:
         ("cr_number", "CR number", "رقم السجل التجاري"),
         ("vat_number", "VAT number", "الرقم الضريبي"),
     ):
-        vals = [(a.doc_key, a.fields.get(fkey, "")) for a in dets if a.fields.get(fkey)]
-        if not vals:
-            continue
-        evidence[fkey] = {doc: v for doc, v in vals}
+        vals = [(a, a.fields[fkey]) for a in printed if a.fields.get(fkey)]
         if len(vals) < 2:
             continue
         compared = True
         if len({_ident_key(v) for _, v in vals}) > 1:
-            listing_en = "; ".join(f"{_att_label(d)[0]}: {v}" for d, v in vals)
-            listing_ar = "؛ ".join(f"{_att_label(d)[1]}: {v}" for d, v in vals)
+            listing_en = "; ".join(f"{_att_label(a)[0]}: {v}" for a, v in vals)
+            listing_ar = "؛ ".join(f"{_att_label(a)[1]}: {v}" for a, v in vals)
             problems_en.append(f"{lab_en} differs across the filed documents ({listing_en})")
             problems_ar.append(f"{lab_ar} يختلف بين المستندات المرفقة ({listing_ar})")
     if not compared:
@@ -1128,7 +1137,7 @@ def attachment_vat_matches_invoice(claim: Claim, params: dict) -> CheckOutcome:
     on the tax invoice — the biller must be the establishment in the vendor
     file (the invoice face itself is QR-cross-checked at intake)."""
     inv = claim.documents.invoice
-    vals = [(a.doc_key, a.fields.get("vat_number", "")) for a in claim.documents.detected_attachments if a.fields.get("vat_number")]
+    vals = [(a, a.fields["vat_number"]) for a in claim.documents.detected_attachments if a.fields.get("vat_number")]
     if inv is None or not inv.seller_vat_number or not vals:
         return CheckOutcome(
             ok=None,
@@ -1136,10 +1145,10 @@ def attachment_vat_matches_invoice(claim: Claim, params: dict) -> CheckOutcome:
             detail_ar="لا يوجد رقم ضريبي في الطرفين للمقارنة.",
         )
     inv_key = _ident_key(inv.seller_vat_number)
-    off = [(d, v) for d, v in vals if _ident_key(v) != inv_key]
+    off = [(a, v) for a, v in vals if _ident_key(v) != inv_key]
     ok = not off
-    listing_en = "; ".join(f"{_att_label(d)[0]}: {v}" for d, v in off)
-    listing_ar = "؛ ".join(f"{_att_label(d)[1]}: {v}" for d, v in off)
+    listing_en = "; ".join(f"{_att_label(a)[0]}: {v}" for a, v in off)
+    listing_ar = "؛ ".join(f"{_att_label(a)[1]}: {v}" for a, v in off)
     return CheckOutcome(
         ok=ok,
         detail_en=(
@@ -1152,7 +1161,7 @@ def attachment_vat_matches_invoice(claim: Claim, params: dict) -> CheckOutcome:
             if ok
             else f"الرقم الضريبي في الفاتورة {inv.seller_vat_number} يختلف عن ملف المورد ({listing_ar}) — قد لا يكون مُصدر الفاتورة هو المنشأة المسجلة."
         ),
-        evidence={"invoice": inv.seller_vat_number, "attachments": {d: v for d, v in vals}},
+        evidence={"invoice": inv.seller_vat_number, "vendor_file": [_doc_entry(a, vat_number=v) for a, v in vals]},
     )
 
 
@@ -1163,16 +1172,23 @@ def attachment_vendor_name_consistent(claim: Claim, params: dict) -> CheckOutcom
     suffixes (…المحدودة), so containment counts as agreement — and a
     disagreement routes to a human (warn), never an automatic accusation."""
     entries: list[tuple[str, str, str]] = []
+    evidence: dict = {}
     if claim.vendor_name_ar:
         entries.append(("claim form", "نموذج المطالبة", claim.vendor_name_ar))
+        evidence["claim"] = claim.vendor_name_ar
     inv = claim.documents.invoice
     if inv is not None and inv.seller_name_ar:
         entries.append(("invoice", "الفاتورة", inv.seller_name_ar))
+        evidence["invoice"] = inv.seller_name_ar
+    docs: list[dict] = []
     for a in claim.documents.detected_attachments:
         name = a.fields.get("vendor_name_ar", "")
         if name:
-            en, ar = _att_label(a.doc_key)
+            en, ar = _att_label(a)
             entries.append((en, ar, name))
+            docs.append(_doc_entry(a, vendor_name_ar=name))
+    if docs:
+        evidence["vendor_file"] = docs
     keyed = [(en, ar, n, _name_key(n)) for en, ar, n in entries if _name_key(n)]
     if len(keyed) < 2:
         return CheckOutcome(
@@ -1197,7 +1213,7 @@ def attachment_vendor_name_consistent(claim: Claim, params: dict) -> CheckOutcom
             if ok
             else f"الاسم في {base_ar} هو '{base_name}' ولا تتفق معه بعض المستندات ({listing_ar})."
         ),
-        evidence={"names": {en: n for en, _, n, _k in keyed}},
+        evidence=evidence,
     )
 
 
@@ -1209,24 +1225,28 @@ def attachment_id_formats(claim: Claim, params: dict) -> CheckOutcome:
     document rather than let a falsely attributed number stand."""
     problems_en: list[str] = []
     problems_ar: list[str] = []
-    evidence: dict = {}
+    docs: list[dict] = []
     seen = False
     for a in claim.documents.detected_attachments:
-        en, ar = _att_label(a.doc_key)
+        en, ar = _att_label(a)
+        bad: dict[str, str] = {}
         cr = a.fields.get("cr_number", "")
         if cr:
             seen = True
             if len(_digits(cr)) != 10:
                 problems_en.append(f"{en}: CR number '{cr}' is not a 10-digit registration number")
                 problems_ar.append(f"{ar}: رقم السجل التجاري '{cr}' ليس رقم سجل من 10 أرقام")
-                evidence.setdefault("cr_number", {})[a.doc_key] = cr
+                bad["cr_number"] = cr
         vat = a.fields.get("vat_number", "")
         if vat:
             seen = True
             if not zatca_qr.vat_number_ok(_digits(vat)):
                 problems_en.append(f"{en}: VAT number '{vat}' is not a valid 15-digit ZATCA number")
                 problems_ar.append(f"{ar}: الرقم الضريبي '{vat}' ليس رقماً ضريبياً نظامياً من 15 رقماً")
-                evidence.setdefault("vat_number", {})[a.doc_key] = vat
+                bad["vat_number"] = vat
+        if bad:
+            docs.append(_doc_entry(a, **bad))
+    evidence: dict = {"vendor_file": docs} if docs else {}
     if not seen:
         return CheckOutcome(ok=None, detail_en="No CR / VAT numbers read from the vendor file.", detail_ar="لم تُقرأ أرقام سجل أو أرقام ضريبية من ملف المورد.")
     ok = not problems_en
@@ -1247,7 +1267,7 @@ def attachment_certificates_valid(claim: Claim, params: dict) -> CheckOutcome:
     watch = [str(d) for d in params.get("documents", ["commercial registration", "zakat certificate", "gosi certificate"])]
     ref = _parse_date(claim.claim_date) or date.today()
     expired: list[tuple[str, str, str]] = []
-    evidence: dict = {"as_of": ref.isoformat()}
+    evidence: dict = {"as_of": ref.isoformat(), "vendor_file": []}
     seen = False
     for a in claim.documents.detected_attachments:
         if a.doc_key not in watch:
@@ -1257,9 +1277,9 @@ def attachment_certificates_valid(claim: Claim, params: dict) -> CheckOutcome:
         if d is None or d.year < 1900:  # not printed, unparseable, or Hijri-printed
             continue
         seen = True
-        evidence[a.doc_key] = d.isoformat()
+        evidence["vendor_file"].append(_doc_entry(a, expiry_date=d.isoformat()))
         if d < ref:
-            en, ar = _att_label(a.doc_key)
+            en, ar = _att_label(a)
             expired.append((en, ar, d.isoformat()))
     if not seen:
         return CheckOutcome(

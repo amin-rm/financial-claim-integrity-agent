@@ -57,6 +57,7 @@ _IDENTIFIER_FIELDS = {
     "contract": ("contract_no",),
 }
 _MIN_ID_LEN = 5  # shorter identifiers are too easy to "find" by accident
+_LONG_ID_LEN = 12  # a 15-digit VAT number: long enough that two wrong digits still name one printed run
 _AMOUNT_TOL = 1.0  # SAR; rounding on printed totals
 _VAT_RATE = 0.15
 
@@ -231,10 +232,22 @@ def _unique(cands: set[str]) -> str | None:
     return next(iter(cands)) if len(cands) == 1 else None
 
 
+def _within_two_digits(a: str, b: str) -> bool:
+    """Same length, one or two positions differ — the net for a long
+    identifier the reader got two digits wrong in (٨٥١ read as ١٨١ in the
+    middle of a 15-digit VAT number on a crisp certificate)."""
+    if len(a) != len(b) or a == b:
+        return False
+    return sum(1 for x, y in zip(a, b) if x != y) <= 2
+
+
 def near_identifier(norm_text: str, ident: str) -> str | None:
     """The ONE token in the text a single slip away from `ident` — in its
     printed form, or in digits-only form for a purely numeric identifier.
-    None when nothing or more than one thing is near (ambiguous = leave it)."""
+    A long numeric identifier (a VAT number) that nothing is one slip from
+    is also allowed a printed run two digits away, still only if it is the
+    only one. None when nothing or more than one thing is near (ambiguous =
+    leave it)."""
     n = normalize(ident)
     if len(n) < _MIN_ID_LEN:
         return None
@@ -243,8 +256,12 @@ def near_identifier(norm_text: str, ident: str) -> str | None:
     if hits:
         return _unique(hits)
     if n.isdigit():
-        runs = {r for r in _DIGIT_RUN.findall(norm_text) if len(r) >= _MIN_ID_LEN and near(r, n)}
-        return _unique(runs)
+        runs = [r for r in _DIGIT_RUN.findall(norm_text) if len(r) >= _MIN_ID_LEN]
+        one = {r for r in runs if near(r, n)}
+        if one:
+            return _unique(one)
+        if len(n) >= _LONG_ID_LEN:
+            return _unique({r for r in runs if _within_two_digits(r, n)})
     return None
 
 

@@ -1,8 +1,9 @@
 import { FileSearch } from "lucide-react"
 
+import { attachmentLabel } from "@/components/AttachmentCards"
 import { StatusPill } from "@/components/StatusPill"
 import { usePdfViewer } from "@/components/PdfViewerContext"
-import { docIndexFor } from "@/lib/evidence"
+import { attachmentFileIndex, docIndexFor } from "@/lib/evidence"
 import { useLang } from "@/lib/i18n"
 import type { Claim, ClaimDocuments, Finding } from "@/types/domain"
 
@@ -161,9 +162,23 @@ const EVIDENCE_LABELS: Record<string, { en: string; ar: string }> = {
   clause_ref: { en: "Clause", ar: "البند" },
   cap_amount: { en: "Ceiling amount", ar: "مبلغ الحد الأقصى" },
   expected_penalty: { en: "Expected penalty (computed)", ar: "الغرامة المتوقعة (محسوبة)" },
+  vendor_file: { en: "Vendor file", ar: "ملف المورد" },
+  cr_number: { en: "CR number", ar: "رقم السجل التجاري" },
+  vendor_name_ar: { en: "Vendor name", ar: "اسم المنشأة" },
+  expiry_date: { en: "Valid until", ar: "صالحة حتى" },
+  as_of: { en: "Checked as of", ar: "بتاريخ" },
 }
 
 const HIDDEN_LEAVES = /(^|\.)(bidi_normalized|has_zatca_stamp|status)$/
+
+/** A vendor-file evidence row (engine `_doc_entry`): the values read from
+ *  one uploaded document, with the `file` / `page` they were read from and
+ *  its doc key. Those three name the row instead of rendering as leaves —
+ *  and locate the value in that very file. */
+const isDocEntry = (siblings: Record<string, unknown>): boolean => typeof siblings["file"] === "string"
+const DOC_ENTRY_META = new Set(["document", "file", "page"])
+const docEntryKey = (entry: Record<string, unknown>): string =>
+  typeof entry["document"] === "string" ? entry["document"] : "other"
 
 /** Where the extractor read a leaf's value: a line-level leaf (a BoQ /
  *  invoice / receipt row identified by its item code) cites the row's page
@@ -212,14 +227,29 @@ export function FindingCard({
   const { openDocument } = usePdfViewer()
 
   const leaves = flattenEvidence(finding.evidence).filter(
-    (l) => !HIDDEN_LEAVES.test(l.path.join("."))
+    (l) =>
+      !HIDDEN_LEAVES.test(l.path.join(".")) &&
+      !(isDocEntry(l.siblings) && DOC_ENTRY_META.has(l.path[l.path.length - 1] ?? ""))
   )
 
-  /** "lines.0.billed" -> "Lines › #1 › Billed qty" (bilingual). */
-  const humanPath = (path: string[]): string =>
+  /** "Zakat certificate — zakat.pdf (p. 1)"; an unidentified document is
+   *  named by its file alone — the reviewer's way to find it. */
+  const docEntryLabel = (entry: Record<string, unknown>): string => {
+    const file = String(entry["file"])
+    const page = Number(entry["page"]) || 0
+    const where = page ? `${file} (${t("p.", "ص")} ${page})` : file
+    const key = docEntryKey(entry)
+    if (key === "other") return where
+    const label = attachmentLabel(key)
+    return `${pick(label.en, label.ar)} — ${where}`
+  }
+
+  /** "lines.0.billed" -> "Lines › #1 › Billed qty" (bilingual); a vendor-file
+   *  row names its document in place of the index. */
+  const humanPath = (path: string[], siblings?: Record<string, unknown>): string =>
     path
       .map((seg) => {
-        if (/^\d+$/.test(seg)) return `#${Number(seg) + 1}`
+        if (/^\d+$/.test(seg)) return siblings && isDocEntry(siblings) ? docEntryLabel(siblings) : `#${Number(seg) + 1}`
         const label = EVIDENCE_LABELS[seg]
         return label ? pick(label.en, label.ar) : seg.replace(/_/g, " ")
       })
@@ -227,6 +257,20 @@ export function FindingCard({
 
   const locate = (leaf: Leaf) => {
     if (!claim) return
+    if (isDocEntry(leaf.siblings)) {
+      const entry = leaf.siblings
+      const index = attachmentFileIndex(claim, String(entry["file"]), docEntryKey(entry))
+      if (index === -1) return
+      openDocument({
+        claimId: claim.id,
+        index,
+        fileName: String(entry["file"]),
+        page: Number(entry["page"]) || undefined,
+        highlight: String(leaf.value),
+        fieldName: `${pick(finding.title_en, finding.title_ar)} — ${humanPath(leaf.path, leaf.siblings)}`,
+      })
+      return
+    }
     const docType = targetDocType(finding.gate, leaf.path)
     const isPenalty = leaf.path.join(".").includes("contract_penalty")
     const penaltyTerm = isPenalty
@@ -266,6 +310,8 @@ export function FindingCard({
   const canLocate = (leaf: Leaf): boolean => {
     if (!claim || leaf.value === null || typeof leaf.value === "boolean") return false
     if (String(leaf.value).trim() === "") return false
+    if (isDocEntry(leaf.siblings))
+      return attachmentFileIndex(claim, String(leaf.siblings["file"]), docEntryKey(leaf.siblings)) !== -1
     // Enum-ish clause fields ("per": day/week, "kind") are never page text.
     if (["per", "kind"].includes(leaf.path[leaf.path.length - 1] ?? "")) return false
     const docType = targetDocType(finding.gate, leaf.path)
@@ -304,7 +350,7 @@ export function FindingCard({
                 className="border-border/70 bg-muted/40 flex items-center gap-2 border-b px-2.5 py-1.5 text-xs last:border-0"
               >
                 <span className="text-muted-foreground min-w-0 flex-1 truncate" dir="auto">
-                  {humanPath(leaf.path)}
+                  {humanPath(leaf.path, leaf.siblings)}
                 </span>
                 <span className="max-w-[45%] truncate font-medium tabular-nums" dir="auto">
                   {display(leaf.value)}

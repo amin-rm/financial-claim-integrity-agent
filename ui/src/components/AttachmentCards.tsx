@@ -1,6 +1,7 @@
 import { FileCheck2, FileQuestion, FileSearch } from "lucide-react"
 
 import { usePdfViewer } from "@/components/PdfViewerContext"
+import { attachmentFileIndex } from "@/lib/evidence"
 import { useLang } from "@/lib/i18n"
 import { cn } from "@/lib/utils"
 import type { Claim, DetectedAttachment } from "@/types/domain"
@@ -48,12 +49,7 @@ export function AttachmentCards({ detected, claim }: { detected: DetectedAttachm
   const { openDocument } = usePdfViewer()
   if (detected.length === 0) return null
 
-  const fileIndex = (d: DetectedAttachment): number => {
-    if (!claim) return -1
-    const byName = claim.source_files.findIndex((f) => f.path.split("/").pop() === d.file_name)
-    if (byName !== -1) return byName
-    return claim.source_files.findIndex((f) => f.doc_type === `attachment:${d.doc_key}`)
-  }
+  const fileIndex = (d: DetectedAttachment): number => attachmentFileIndex(claim, d.file_name, d.doc_key)
 
   const view = (d: DetectedAttachment) => {
     if (!claim) return

@@ -128,9 +128,10 @@ def _fallback(file_names: list[str]) -> list[DetectedAttachment]:
 def witness_identity_fields(fields: dict[str, str], raw_text: str) -> dict[str, str]:
     """The invoice reader's text-layer witness, applied to the identity
     fields: a born-digital certificate carries its digits EXACTLY in the PDF
-    text layer, while the vision read can transpose or drop one. When a read
-    identifier is absent from a usable text layer and exactly ONE token sits
-    a single slip away, the printed token replaces the read — silently: the
+    text layer, while the vision read can transpose or drop one — or, in a
+    15-digit VAT number, two. When a read identifier is absent from a usable
+    text layer and exactly ONE token sits a slip away (two digits, for a
+    long number), the printed token replaces the read — silently: the
     reader getting the digits right, not a finding (see text_layer.py). A
     falsely attributed CR number is worse than a missing one."""
     from app.services.extraction.text_layer import contains_identifier, near_identifier, normalize, usable
@@ -218,7 +219,7 @@ def _identify_vision(path: Path, client: Any) -> list[DetectedAttachment]:
 
     s = get_settings()
     data = path.read_bytes()
-    stamp = f"{_VISION_SYSTEM}\x00{vision_model()}\x00{s.gpt_vision_attachment_max_pages}\x00img{s.gpt_vision_render_dpi}\x00w2"
+    stamp = f"{_VISION_SYSTEM}\x00{vision_model()}\x00{s.gpt_vision_attachment_max_pages}\x00img{s.gpt_vision_render_dpi}\x00w3"
     cache = _CACHE_DIR / f"{hashlib.sha256(data + stamp.encode('utf-8')).hexdigest()}.json"
     if s.extraction_cache and cache.exists():
         try:

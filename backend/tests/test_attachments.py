@@ -40,19 +40,19 @@ def test_bundle_scan_yields_one_detection_per_document():
     Client-observed 2026-09-01: a 7-page bundle (zakat p1, chamber p2, CR p3,
     saudization p4 ...) must not collapse into a single 'zakat' detection."""
     raw = {"documents": [
-        {"doc_key": "zakat certificate", "page": 1, "fields": {"reference_no": "1027070528"}},
-        {"doc_key": "commercial registration", "page": 3, "fields": {"cr_number": "7030999093"}},
+        {"doc_key": "zakat certificate", "page": 1, "fields": {"reference_no": "1027150932"}},
+        {"doc_key": "commercial registration", "page": 3, "fields": {"cr_number": "7031884471"}},
         {"doc_key": "zakat certificate", "page": 5, "fields": {}},  # duplicate type: first wins
         {"doc_key": "iban letter", "page": 7, "fields": {}},  # unknown key: dropped
     ]}
-    dets = entries_from_raw(raw, "شهادات شركة  صناع.pdf")
+    dets = entries_from_raw(raw, "شهادات شركة  البيت.pdf")
     assert [(d.doc_key, d.page) for d in dets] == [("zakat certificate", 1), ("commercial registration", 3)]
-    assert dets[1].fields["cr_number"] == "7030999093"
-    assert all(d.file_name == "شهادات شركة  صناع.pdf" for d in dets)
+    assert dets[1].fields["cr_number"] == "7031884471"
+    assert all(d.file_name == "شهادات شركة  البيت.pdf" for d in dets)
 
 
 def test_legacy_single_object_output_still_parses():
-    dets = entries_from_raw({"doc_key": "gosi certificate", "page": 1, "fields": {"reference_no": "115206555"}}, "gosi.pdf")
+    dets = entries_from_raw({"doc_key": "gosi certificate", "page": 1, "fields": {"reference_no": "115318877"}}, "gosi.pdf")
     assert [(d.doc_key, d.page) for d in dets] == [("gosi certificate", 1)]
 
 

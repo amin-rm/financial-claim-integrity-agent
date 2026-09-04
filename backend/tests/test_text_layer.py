@@ -66,6 +66,18 @@ def test_contains_identifier_and_amount_in_normalised_garbled_text():
     assert not tl.contains_amount(norm, 30000.5)
 
 
+def test_long_identifier_gets_a_two_digit_net_only_when_unique():
+    # A VAT group certificate (VRM-900005): the reader returned ٨٥١ as ١٨١ in the
+    # middle of the 15-digit number; the printed run is the only thing that close.
+    text = tl.normalize("الرقم الضريبي: ٣٠٠٠٩٢٤٧٨٥١٠٠٠٣ . رقم الشهادة 100200000418627 الهاتف ٠٠٩٦٦٥٠١٢٣٤٥٦٧")
+    assert tl.near_identifier(text, "300092471810003") == "300092478510003"
+    # a 10-digit CR number two digits off stays with the reader — too short for the wider net
+    assert tl.near_identifier(tl.normalize("السجل التجاري 1010414975 رقم 1026258792"), "1010418675") is None
+    # two printed runs both within two digits = ambiguous = leave it
+    two = tl.normalize("300092478510003 and 300092471810993 ref 100200000418627")
+    assert tl.near_identifier(two, "300092471810003") is None
+
+
 def test_near_is_one_vision_slip():
     assert tl.near("301987654300003", "310987654300003")  # adjacent transposition
     assert tl.near("310987654380003", "310987654300003")  # one digit misread

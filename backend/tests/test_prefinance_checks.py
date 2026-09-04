@@ -199,3 +199,49 @@ def test_witness_leaves_confirmed_values_alone():
 def test_witness_does_nothing_without_text_layer():
     fields = {"cr_number": "1010123465"}
     assert witness_identity_fields(fields, "") == fields
+
+
+_CERT_TEXT = (
+    "شهادة تسجيل مجموعة ضريبية في ضريبة القيمة المضافة\n"
+    "الرقم الضريبي: ٣٠٠٠٩٢٤٧٨٥١٠٠٠٣ . مرفق بيان بأعضاء المجموعة الضريبية.\n"
+    "100200000418627\n"
+    "الهاتف: ٠٠٩٦٦٥٠١٢٣٤٥٦٧\n"
+)
+
+
+def test_witness_settles_two_wrong_digits_in_a_vat_number():
+    # VRM-900005: the reader returned ٨٥١ as ١٨١ inside the group's VAT number;
+    # the certificate's text layer prints it exactly.
+    fields = {"vat_number": "300092471810003", "reference_no": "100200000418627"}
+    out = witness_identity_fields(fields, _CERT_TEXT)
+    assert out["vat_number"] == "300092478510003"
+    assert out["reference_no"] == "100200000418627"
+
+
+# ── findings name the document they read ───────────────────────────────────
+
+
+def test_findings_name_the_file_and_page_of_each_document():
+    inv = InvoiceDoc(invoice_no="INV-1", seller_vat_number="300092478510003")
+    bundle = DetectedAttachment(file_name="شهادات الواحة222.pdf", doc_key="other", page=2, fields={"vat_number": "300092471810003"})
+    coc_print = DetectedAttachment(file_name="طباعة (1).pdf", doc_key="other", page=1, fields={"vat_number": "300092478510003"})
+    claim = _claim([coc_print, bundle], invoice=inv)
+    out = CHECKS["attachment_vat_matches_invoice"](claim, {})
+    assert out.ok is False
+    assert "شهادات الواحة222.pdf p. 2: 300092471810003" in out.detail_en
+    assert "شهادات الواحة222.pdf ص 2" in out.detail_ar
+    assert "other" not in out.detail_en
+    rows = out.evidence["vendor_file"]
+    assert [r["file"] for r in rows] == ["طباعة (1).pdf", "شهادات الواحة222.pdf"]  # two "other" documents, both kept
+    assert rows[1] == {"document": "other", "file": "شهادات الواحة222.pdf", "page": 2, "vat_number": "300092471810003"}
+    ident = CHECKS["attachment_identity_consistent"](claim, {})
+    assert ident.ok is False
+    assert len(ident.evidence["vendor_file"]) == 2
+
+
+def test_identified_document_label_carries_its_type_and_file():
+    det = DetectedAttachment(file_name="zakat.pdf", doc_key="zakat certificate", page=1, fields={"expiry_date": "2026-04-30"})
+    out = CHECKS["attachment_certificates_valid"](_claim([det], claim_date="2026-06-01"), {})
+    assert out.ok is False
+    assert "Zakat certificate — zakat.pdf p. 1 expired 2026-04-30" in out.detail_en
+    assert out.evidence["vendor_file"] == [{"document": "zakat certificate", "file": "zakat.pdf", "page": 1, "expiry_date": "2026-04-30"}]
