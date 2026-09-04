@@ -164,6 +164,7 @@ const EVIDENCE_LABELS: Record<string, { en: string; ar: string }> = {
   expected_penalty: { en: "Expected penalty (computed)", ar: "الغرامة المتوقعة (محسوبة)" },
   vendor_file: { en: "Vendor file", ar: "ملف المورد" },
   cr_number: { en: "CR number", ar: "رقم السجل التجاري" },
+  unified_number: { en: "Unified national number", ar: "الرقم الوطني الموحد" },
   vendor_name_ar: { en: "Vendor name", ar: "اسم المنشأة" },
   expiry_date: { en: "Valid until", ar: "صالحة حتى" },
   as_of: { en: "Checked as of", ar: "بتاريخ" },

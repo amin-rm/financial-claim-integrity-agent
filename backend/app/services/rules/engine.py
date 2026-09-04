@@ -1093,7 +1093,16 @@ def _digits(value: str) -> str:
 
 
 def _cr_ok(value: str) -> bool:
-    return len(_digits(value)) == 10
+    """The legacy, region-coded registration number (1010…, 2050…, 4030…)."""
+    d = _digits(value)
+    return len(d) == 10 and not d.startswith("7")
+
+
+def _unified_ok(value: str) -> bool:
+    """The unified national number — 10 digits starting with 7, the
+    registration number itself since the 2025 Commercial Register Law."""
+    d = _digits(value)
+    return len(d) == 10 and d.startswith("7")
 
 
 def _vat_ok(value: str) -> bool:
@@ -1103,8 +1112,11 @@ def _vat_ok(value: str) -> bool:
 # Only an identifier of the official shape enters a cross-document
 # comparison: a "CR number" of five digits is a postal code the reader filed
 # in the wrong slot — a reading problem for identifier_format to point at,
-# never evidence of a second establishment.
-_ID_OK = {"cr_number": _cr_ok, "vat_number": _vat_ok}
+# never evidence of a second establishment. Each KIND is compared with its
+# own kind: a 2025-format CR certificate prints only the unified number and
+# the zakat certificate prints it beside the legacy CR — the bridge between
+# the two numbering schemes during the transition.
+_ID_OK = {"cr_number": _cr_ok, "unified_number": _unified_ok, "vat_number": _vat_ok}
 
 
 def _well_formed_ids(a: DetectedAttachment, keys: tuple[str, ...]) -> dict[str, str]:
@@ -1116,7 +1128,7 @@ def attachment_identity_consistent(claim: Claim, params: dict) -> CheckOutcome:
     """Every CR / VAT number printed across the vendor-file documents must be
     ONE number: a certificate carrying a different registration belongs to a
     different establishment — wrongly filed, or wrongly read."""
-    ids = ("cr_number", "vat_number")
+    ids = ("cr_number", "unified_number", "vat_number")
     printed = [(a, ok) for a in claim.documents.detected_attachments if (ok := _well_formed_ids(a, ids))]
     evidence: dict = {"vendor_file": [_doc_entry(a, **ok) for a, ok in printed]}
     problems_en: list[str] = []
@@ -1124,6 +1136,7 @@ def attachment_identity_consistent(claim: Claim, params: dict) -> CheckOutcome:
     compared = False
     for fkey, lab_en, lab_ar in (
         ("cr_number", "CR number", "رقم السجل التجاري"),
+        ("unified_number", "Unified national number", "الرقم الوطني الموحد"),
         ("vat_number", "VAT number", "الرقم الضريبي"),
     ):
         vals = [(a, ok[fkey]) for a, ok in printed if fkey in ok]
@@ -1252,16 +1265,25 @@ def attachment_id_formats(claim: Claim, params: dict) -> CheckOutcome:
         en, ar = _att_label(a)
         bad: dict[str, str] = {}
         cr = a.fields.get("cr_number", "")
+        uni = a.fields.get("unified_number", "")
         if cr:
             seen = True
             if not _cr_ok(cr):
                 problems_en.append(f"{en}: CR number '{cr}' is not a 10-digit registration number")
                 problems_ar.append(f"{ar}: رقم السجل التجاري '{cr}' ليس رقم سجل من 10 أرقام")
                 bad["cr_number"] = cr
-        elif a.doc_key == "commercial registration":
+        if uni:
             seen = True
-            problems_en.append(f"{en}: no 10-digit CR number could be read")
-            problems_ar.append(f"{ar}: لم يُقرأ منه رقم سجل تجاري من 10 أرقام")
+            if not _unified_ok(uni):
+                problems_en.append(f"{en}: unified national number '{uni}' is not a 10-digit number starting with 7")
+                problems_ar.append(f"{ar}: الرقم الوطني الموحد '{uni}' ليس رقماً من 10 أرقام يبدأ بـ 7")
+                bad["unified_number"] = uni
+        if not cr and not uni and a.doc_key == "commercial registration":
+            # The 2025-format certificate prints only the unified number —
+            # either identifier satisfies the CR certificate.
+            seen = True
+            problems_en.append(f"{en}: no CR or unified national number could be read")
+            problems_ar.append(f"{ar}: لم يُقرأ منه رقم سجل تجاري أو رقم وطني موحد")
         vat = a.fields.get("vat_number", "")
         if vat:
             seen = True

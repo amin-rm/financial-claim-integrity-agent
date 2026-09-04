@@ -38,6 +38,7 @@ export function attachmentLabel(key: string): { en: string; ar: string } {
 const FIELD_LABELS: Record<string, { en: string; ar: string }> = {
   vendor_name_ar: { en: "Vendor name", ar: "اسم المنشأة" },
   cr_number: { en: "CR number", ar: "رقم السجل التجاري" },
+  unified_number: { en: "Unified national number", ar: "الرقم الوطني الموحد" },
   vat_number: { en: "VAT number", ar: "الرقم الضريبي" },
   reference_no: { en: "Document no.", ar: "رقم المستند" },
   issue_date: { en: "Issued", ar: "تاريخ الإصدار" },
@@ -56,14 +57,14 @@ export function AttachmentCards({ detected, claim }: { detected: DetectedAttachm
     const index = fileIndex(d)
     if (index === -1) return
     const label = attachmentLabel(d.doc_key)
-    const key = d.fields.reference_no || d.fields.cr_number || d.fields.vat_number
+    const key = d.fields.reference_no || d.fields.cr_number || d.fields.unified_number || d.fields.vat_number
     openDocument({
       claimId: claim.id,
       index,
       fileName: d.file_name,
       page: d.page || undefined,
       highlight: key || undefined,
-      highlightAlso: [d.fields.cr_number, d.fields.vat_number, d.fields.expiry_date].filter(
+      highlightAlso: [d.fields.cr_number, d.fields.unified_number, d.fields.vat_number, d.fields.expiry_date].filter(
         (v): v is string => !!v && v !== key
       ),
       fieldName: pick(label.en, label.ar),

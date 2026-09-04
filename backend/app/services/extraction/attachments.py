@@ -43,7 +43,7 @@ ATTACHMENT_TYPES: dict[str, tuple[str, str, list[str]]] = {
     "gosi certificate": ("GOSI certificate", "شهادة التأمينات الاجتماعية", ["gosi", "تأمينات", "insurance"]),
 }
 
-FIELD_KEYS = ["vendor_name_ar", "cr_number", "vat_number", "reference_no", "issue_date", "expiry_date"]
+FIELD_KEYS = ["vendor_name_ar", "cr_number", "unified_number", "vat_number", "reference_no", "issue_date", "expiry_date"]
 
 _AR_DIGITS = str.maketrans("٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹", "01234567890123456789")
 
@@ -52,24 +52,52 @@ def _digits(value: str) -> str:
     return re.sub(r"\D", "", (value or "").translate(_AR_DIGITS))
 
 
+# Two establishment numbers, both 10 digits. The LEGACY commercial
+# registration number is region-coded (1010… Riyadh, 2050… Dammam, 4030…
+# Jeddah). The UNIFIED NATIONAL NUMBER (الرقم الوطني الموحد, issued by the
+# National Information Center) always starts with 7 — and since the
+# Commercial Register Law of 3 April 2025 it IS the registration number:
+# the new one-page certificate prints nothing else, while legacy numbers
+# are being retired through a grace period to 2030. A zakat certificate
+# prints both, side by side. So the two are told apart by FORMAT, never by
+# the label the reader saw.
+
+
 def cr_number_ok(value: str) -> bool:
-    """A Ministry of Commerce registration number is 10 digits — nothing else is one."""
-    return len(_digits(value)) == 10
+    d = _digits(value)
+    return len(d) == 10 and not d.startswith("7")
+
+
+def unified_number_ok(value: str) -> bool:
+    d = _digits(value)
+    return len(d) == 10 and d.startswith("7")
 
 
 def plausible_identity_fields(fields: dict[str, str], *, file_name: str = "") -> dict[str, str]:
-    """Drop what cannot be the identifier it was filed under. A schema-wide
-    read fills every slot it can: on an award letter that prints no CR at
-    all it returned the postal code (11437) as cr_number, and the identity
-    cross-check then accused the vendor of being "a different establishment".
-    A CR number is 10 digits and a ZATCA VAT number 15 starting and ending
-    in 3; a value of another shape is another number. A falsely attributed
+    """File each establishment number by its format, then drop what cannot
+    be the identifier it was filed under. A schema-wide read fills every
+    slot it can: on an award letter that prints no CR at all it returned the
+    postal code (11437) as cr_number, and on a 2025-format CR certificate it
+    files the unified number (7003145926) as the CR — either way the
+    identity cross-check then accused the vendor of being "a different
+    establishment". A CR number is 10 region-coded digits, a unified number
+    10 digits starting with 7, a ZATCA VAT number 15 starting and ending in
+    3; a value of another shape is another number. A falsely attributed
     identifier is worse than a missing one."""
     from app.services.validators import zatca_qr
 
     out = dict(fields)
+    cr, uni = out.pop("cr_number", ""), out.pop("unified_number", "")
+    for value, origin in ((cr, "cr_number"), (uni, "unified_number")):
+        if not value:
+            continue
+        slot = "unified_number" if unified_number_ok(value) else "cr_number" if cr_number_ok(value) else origin
+        if slot != origin:
+            logger.info("attachment read: %s %r on %s filed as %s", origin, value, file_name, slot)
+        out.setdefault(slot, value)
     for key, ok, shape in (
-        ("cr_number", cr_number_ok, "10-digit CR number"),
+        ("cr_number", cr_number_ok, "region-coded 10-digit CR number"),
+        ("unified_number", unified_number_ok, "10-digit unified national number starting with 7"),
         ("vat_number", lambda v: zatca_qr.vat_number_ok(_digits(v)), "15-digit VAT number"),
     ):
         value = out.get(key)
@@ -93,11 +121,18 @@ or unclear format is still the document it says it is.
   NOT a chamber of commerce (الغرفة التجارية) membership, a VAT registration,
   or a municipal licence — another certificate printing a CR number does not
   become the CR.
-- cr_number = ONLY the 10-digit رقم السجل التجاري. A postal code (الرمز
-  البريدي, 5 digits), a P.O. box (ص.ب), a phone number, a tender / PO / RFQ
-  number, an outgoing-letter number (صادر) or a certificate number is NEVER
-  it. Award letters and commencement minutes usually print no CR at all —
-  leave cr_number empty rather than fill it with another number.
+- Two establishment numbers, both 10 digits: the LEGACY CR number (رقم
+  السجل التجاري, region-coded: 1010…, 2050…, 4030…) = cr_number, and the
+  UNIFIED NATIONAL NUMBER (الرقم الوطني الموحد / الرقم الموحد للمنشأة / رقم
+  هوية, always starting with 700) = unified_number. Since the 2025
+  Commercial Register Law the CR certificate prints ONLY the unified number
+  as the registration number — a 700… number goes in unified_number even
+  when its label says السجل التجاري; a zakat certificate prints both.
+  Neither is a postal code (الرمز البريدي, 5 digits), a P.O. box (ص.ب), a
+  phone number, a tender / PO / RFQ number, an outgoing-letter number
+  (صادر), a TIN (الرقم المميز) or a certificate number. Award letters and
+  commencement minutes usually print none — leave both empty rather than
+  fill them with another number.
   vat_number = ONLY the 15-digit الرقم الضريبي (starts with 3).
 - العقد = contract; جدول الكميات = boq; خطاب الترسية / إشعار الترسية = award
   letter; محضر البدء بالأعمال / محضر تسليم الموقع = work commencement; شهادة
@@ -119,7 +154,7 @@ or "other" if none applies.
 
 OUTPUT — return ONLY this JSON (no fences, no commentary), input-file order:
 [{{"file_name": "", "doc_key": "", "fields": {{
-  "vendor_name_ar": "", "cr_number": "", "vat_number": "",
+  "vendor_name_ar": "", "cr_number": "", "unified_number": "", "vat_number": "",
   "reference_no": "", "issue_date": "", "expiry_date": ""}}}}]
 
 RULES
@@ -179,7 +214,7 @@ def witness_identity_fields(fields: dict[str, str], raw_text: str) -> dict[str, 
         return fields
     norm = normalize(raw_text)
     out = dict(fields)
-    for key in ("cr_number", "vat_number", "reference_no"):
+    for key in ("cr_number", "unified_number", "vat_number", "reference_no"):
         value = out.get(key) or ""
         if not value or contains_identifier(norm, value):
             continue
@@ -206,7 +241,7 @@ or "other" if none applies.
 
 OUTPUT — return ONLY this JSON (no fences, no commentary):
 {{"documents": [{{"doc_key": "", "page": 1, "fields": {{
-  "vendor_name_ar": "", "cr_number": "", "vat_number": "",
+  "vendor_name_ar": "", "cr_number": "", "unified_number": "", "vat_number": "",
   "reference_no": "", "issue_date": "", "expiry_date": ""}}}}]}}
 
 RULES
@@ -265,7 +300,7 @@ def _scan_witness(path: Path, page: int, last_page: int, fields: dict[str, str])
     from app.services.extraction import text_layer
     from app.services.extraction.locate import page_text
 
-    wanted = [fields[k] for k in ("cr_number", "vat_number") if fields.get(k)]
+    wanted = [fields[k] for k in ("cr_number", "unified_number", "vat_number") if fields.get(k)]
     if not wanted:
         return fields
     texts: list[str] = []

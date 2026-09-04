@@ -47,7 +47,9 @@ def test_bundle_scan_yields_one_detection_per_document():
     ]}
     dets = entries_from_raw(raw, "شهادات شركة  البيت.pdf")
     assert [(d.doc_key, d.page) for d in dets] == [("zakat certificate", 1), ("commercial registration", 3)]
-    assert dets[1].fields["cr_number"] == "7031884471"
+    # 7031884471 is that vendor's unified national number (the 2025-format
+    # certificate prints nothing else) — filed by its format, not the slot.
+    assert dets[1].fields == {"unified_number": "7031884471"}
     assert all(d.file_name == "شهادات شركة  البيت.pdf" for d in dets)
 
 
@@ -70,6 +72,19 @@ def test_identifier_of_the_wrong_shape_is_not_stored():
     [det] = entries_from_raw(raw, "cr.pdf")
     assert det.fields["cr_number"] == "١٠١٠٢٠٤٦٣١"
     assert "vat_number" not in det.fields
+
+
+def test_unified_number_is_filed_by_format_whatever_the_label():
+    # VRM-900002: the 2026 CR certificate prints only the unified national
+    # number (7003145926) — the reader put it in cr_number.
+    raw = {"documents": [{"doc_key": "commercial registration", "page": 1, "fields": {"cr_number": "7003145926"}}]}
+    [det] = entries_from_raw(raw, "cr.pdf")
+    assert det.fields == {"unified_number": "7003145926"}
+    # the zakat certificate prints both; swapped slots are put right, digits untouched
+    raw = {"documents": [{"doc_key": "zakat certificate", "page": 1, "fields": {
+        "cr_number": "٧٠٠٣١٤٥٩٢٦", "unified_number": "١٠١٠٣٨٨١٢٠"}}]}
+    [det] = entries_from_raw(raw, "zakat.pdf")
+    assert det.fields == {"unified_number": "٧٠٠٣١٤٥٩٢٦", "cr_number": "١٠١٠٣٨٨١٢٠"}
 
 
 def test_scan_witness_uses_page_ocr_and_stops_once_placed(monkeypatch):

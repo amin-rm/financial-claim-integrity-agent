@@ -266,8 +266,24 @@ def test_cr_certificate_without_a_readable_cr_warns():
     cr = DetectedAttachment(file_name="cr.pdf", doc_key="commercial registration", page=1, fields={"vendor_name_ar": "شركة"})
     out = CHECKS["attachment_id_formats"](_claim([cr]), {})
     assert out.ok is False
-    assert "Commercial registration — cr.pdf p. 1: no 10-digit CR number could be read" in out.detail_en
+    assert "Commercial registration — cr.pdf p. 1: no CR or unified national number could be read" in out.detail_en
     assert CHECKS["attachment_identity_consistent"](_claim([cr]), {}).ok is None
+
+
+def test_new_cr_certificate_links_to_the_zakat_certificate_through_the_unified_number():
+    # VRM-900002: the 2026 CR certificate prints only the unified national
+    # number; the zakat certificate prints it beside the legacy CR.
+    cr = DetectedAttachment(file_name="cr.pdf", doc_key="commercial registration", page=1, fields={"unified_number": "7003145926"})
+    zakat = DetectedAttachment(
+        file_name="zakat.pdf", doc_key="zakat certificate", page=1, fields={"cr_number": "1010388120", "unified_number": "٧٠٠٣١٤٥٩٢٦"}
+    )
+    claim = _claim([cr, zakat])
+    assert CHECKS["attachment_identity_consistent"](claim, {}).ok is True
+    assert CHECKS["attachment_id_formats"](claim, {}).ok is True
+    # a different unified number IS a different establishment
+    other = DetectedAttachment(file_name="gosi.pdf", doc_key="gosi certificate", page=1, fields={"unified_number": "7009999999"})
+    out = CHECKS["attachment_identity_consistent"](_claim([cr, zakat, other]), {})
+    assert out.ok is False and "7009999999" in out.detail_en and "Unified national number" in out.detail_en
 
 
 def test_identified_document_label_carries_its_type_and_file():
