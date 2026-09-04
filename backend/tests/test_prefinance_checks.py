@@ -218,6 +218,14 @@ def test_witness_settles_two_wrong_digits_in_a_vat_number():
     assert out["reference_no"] == "100200000418627"
 
 
+def test_witness_settles_two_wrong_digits_in_a_cr_number():
+    # VRM-900001 zakat certificate: ٢ and ٣ came back as ٧ in the CR number.
+    text = "الرقم المميز ٣١١٠٠٤٤٢٩٦\nرقم الشهادة ١٠٢٦١١٨٨٤٥\nرقم هوية ٧٠٠١١٨٨٢٤٥\nسجل تجاري / رخصة / عقد رقم ١٠١٠٢٠٤٦٣١\n"
+    out = witness_identity_fields({"cr_number": "١٠١٠٧٠٤٦٧١", "reference_no": "1026118845"}, text)
+    assert out["cr_number"] == "1010204631"
+    assert out["reference_no"] == "1026118845"
+
+
 # ── findings name the document they read ───────────────────────────────────
 
 

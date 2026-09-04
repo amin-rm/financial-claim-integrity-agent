@@ -57,7 +57,7 @@ _IDENTIFIER_FIELDS = {
     "contract": ("contract_no",),
 }
 _MIN_ID_LEN = 5  # shorter identifiers are too easy to "find" by accident
-_LONG_ID_LEN = 12  # a 15-digit VAT number: long enough that two wrong digits still name one printed run
+_LONG_ID_LEN = 10  # a 10-digit CR or 15-digit VAT number: long enough that two wrong digits still name one printed run
 _AMOUNT_TOL = 1.0  # SAR; rounding on printed totals
 _VAT_RATE = 0.15
 
@@ -235,7 +235,8 @@ def _unique(cands: set[str]) -> str | None:
 def _within_two_digits(a: str, b: str) -> bool:
     """Same length, one or two positions differ — the net for a long
     identifier the reader got two digits wrong in (٨٥١ read as ١٨١ in the
-    middle of a 15-digit VAT number on a crisp certificate)."""
+    middle of a 15-digit VAT number; ٢ and ٣ read as ٧ in a 10-digit CR —
+    both on crisp born-digital certificates)."""
     if len(a) != len(b) or a == b:
         return False
     return sum(1 for x, y in zip(a, b) if x != y) <= 2

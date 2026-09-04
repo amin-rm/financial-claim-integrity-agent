@@ -71,8 +71,13 @@ def test_long_identifier_gets_a_two_digit_net_only_when_unique():
     # middle of the 15-digit number; the printed run is the only thing that close.
     text = tl.normalize("الرقم الضريبي: ٣٠٠٠٩٢٤٧٨٥١٠٠٠٣ . رقم الشهادة 100200000418627 الهاتف ٠٠٩٦٦٥٠١٢٣٤٥٦٧")
     assert tl.near_identifier(text, "300092471810003") == "300092478510003"
-    # a 10-digit CR number two digits off stays with the reader — too short for the wider net
-    assert tl.near_identifier(tl.normalize("السجل التجاري 1010414975 رقم 1026258792"), "1010418675") is None
+    # A zakat certificate (VRM-900001): ٢ and ٣ read as ٧ in the 10-digit CR; the
+    # other numbers on the page (TIN, certificate no., unified no.) are nowhere near.
+    zakat = tl.normalize("الرقم المميز ٣١١٠٠٤٤٢٩٦ رقم الشهادة ١٠٢٦١١٨٨٤٥ رقم هوية ٧٠٠١١٨٨٢٤٥ سجل تجاري / رخصة / عقد رقم ١٠١٠٢٠٤٦٣١")
+    assert tl.near_identifier(zakat, "١٠١٠٧٠٤٦٧١") == "1010204631"
+    # a main CR and a branch CR one digit apart: a read one slip from both is ambiguous = leave it
+    branches = tl.normalize("سجل تجاري ١٠١٠٢٠٤٦٣١ فرع ١٠١٠٢٠٤٧٣١")
+    assert tl.near_identifier(branches, "1010204831") is None
     # two printed runs both within two digits = ambiguous = leave it
     two = tl.normalize("300092478510003 and 300092471810993 ref 100200000418627")
     assert tl.near_identifier(two, "300092471810003") is None

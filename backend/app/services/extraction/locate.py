@@ -191,6 +191,14 @@ def _get_page_layout(doc_path: Path, page: int) -> dict[str, Any]:
     return layout
 
 
+def page_text(doc_path: Path, page: int) -> str:
+    """The OCR'd text of one page (CU's lines, in CU's order), from the same
+    cache the evidence locate fills — a scan's stand-in for a text layer
+    when an identifier needs witnessing."""
+    layout = _get_page_layout(doc_path, page)
+    return "\n".join(str(item.get("content") or "") for item in layout.get("lines") or [])
+
+
 def _flatten(items: list[dict[str, Any]]) -> tuple[str, list[int]]:
     """Concatenated normalised text of every item + the owning item index of
     each char. Items are joined WITHOUT a separator so a value the OCR split

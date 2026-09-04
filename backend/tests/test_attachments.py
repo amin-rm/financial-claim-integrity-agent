@@ -72,6 +72,37 @@ def test_identifier_of_the_wrong_shape_is_not_stored():
     assert "vat_number" not in det.fields
 
 
+def test_scan_witness_uses_page_ocr_and_stops_once_placed(monkeypatch):
+    from pathlib import Path
+
+    from app.services.extraction import attachments, locate
+
+    # The Ministry of Commerce certificate of VRM-900001: a QR card (p1), the
+    # certificate (p2, رقم المنشأة in Arabic-Indic digits), a third page.
+    ocr = {
+        1: "رمزك التجاري\nالسجل التجاري: 1010204631\nwww.mc.gov.sa 11162 4444",
+        2: "الرقم الموحد : ٧٠٠١١٨٨٢٤٥\nرقم المنشأة : ١٠١٠٢٠٤٦٣١\nالرمز البريدي : ١١٣٢٤\nص.ب : ٢٢٥٠٢\nهاتف : ٠١١٤٤٥٥٦٦٧",
+    }
+    calls: list[int] = []
+
+    def fake_page_text(path: Path, page: int) -> str:
+        calls.append(page)
+        return ocr.get(page, "")
+
+    monkeypatch.setattr(locate, "page_text", fake_page_text)
+    # ٢ read as ٧: the printed number is the one thing that close in the OCR
+    out = attachments._scan_witness(Path("cr.pdf"), 2, 3, {"cr_number": "1010724631", "issue_date": "1446/06/20"})
+    assert out["cr_number"] == "1010204631" and out["issue_date"] == "1446/06/20"
+    # a correct read is confirmed on the cited page alone — no neighbour OCR
+    calls.clear()
+    out = attachments._scan_witness(Path("cr.pdf"), 2, 3, {"cr_number": "١٠١٠٢٠٤٦٣١"})
+    assert out["cr_number"] == "١٠١٠٢٠٤٦٣١" and calls == [2]
+    # nothing to witness = no OCR at all
+    calls.clear()
+    assert attachments._scan_witness(Path("cr.pdf"), 2, 3, {"reference_no": "7001188245"}) == {"reference_no": "7001188245"}
+    assert calls == []
+
+
 def test_nothing_recognized_parses_to_empty():
     assert entries_from_raw({"documents": [{"doc_key": "other", "page": 1}]}, "x.pdf") == []
     assert entries_from_raw({"doc_key": "other"}, "x.pdf") == []

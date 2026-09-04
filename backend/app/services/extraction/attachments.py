@@ -252,15 +252,53 @@ def entries_from_raw(raw: Any, file_name: str) -> list[DetectedAttachment]:
     return out
 
 
+def _scan_witness(path: Path, page: int, last_page: int, fields: dict[str, str]) -> dict[str, str]:
+    """A scan has no text layer to witness its identifiers, and a second
+    model read is no witness either — measured on a Ministry of Commerce
+    certificate, a focused re-read turned a CORRECT ١٠١٠٢٠٤٦٣١ into
+    1010724631 (the same ٢/٧ blind spot on thin Arabic-Indic digits). So a
+    scan gets a deterministic OCR of its cited page (Azure CU, cached with
+    the evidence locate's layout) as the text to witness against; a
+    neighbour page joins only while a read identifier is still unplaced —
+    the schema read's page attribution slips by one on a multi-page
+    certificate (QR card, certificate, branches list)."""
+    from app.services.extraction import text_layer
+    from app.services.extraction.locate import page_text
+
+    wanted = [fields[k] for k in ("cr_number", "vat_number") if fields.get(k)]
+    if not wanted:
+        return fields
+    texts: list[str] = []
+    for p in (page, page - 1, page + 1):
+        if not 1 <= p <= last_page:
+            continue
+        try:
+            texts.append(page_text(path, p))
+        except Exception:
+            logger.warning("scan witness: OCR unavailable for %s p.%d", path.name, p, exc_info=True)
+            continue
+        norm = text_layer.normalize("\n".join(texts))
+        if all(text_layer.contains_identifier(norm, v) for v in wanted):
+            break
+    return witness_identity_fields(fields, "\n".join(texts)) if texts else fields
+
+
 def _identify_vision(path: Path, client: Any) -> list[DetectedAttachment]:
     """GPT vision read of ONE upload (first pages only), cached by content.
     Returns every document identified in the file — one for a plain
-    certificate, several for a bundle scan."""
+    certificate, several for a bundle scan. Identifiers get the invoice
+    reader's treatment: a born-digital file's text layer rides along as a
+    hint (exact digits to copy) and witnesses the result; a scan is
+    witnessed against a deterministic OCR of its cited page instead."""
+    from app.services.extraction import text_layer
     from app.services.extraction.gpt_vision import build_units, call_json, unit_blocks, vision_model
 
     s = get_settings()
     data = path.read_bytes()
-    stamp = f"{_VISION_SYSTEM}\x00{vision_model()}\x00{s.gpt_vision_attachment_max_pages}\x00img{s.gpt_vision_render_dpi}\x00w3"
+    stamp = (
+        f"{_VISION_SYSTEM}\x00ocr-witness\x00{vision_model()}\x00{s.gpt_vision_attachment_max_pages}"
+        f"\x00img{s.gpt_vision_render_dpi}\x00w4"
+    )
     cache = _CACHE_DIR / f"{hashlib.sha256(data + stamp.encode('utf-8')).hexdigest()}.json"
     if s.extraction_cache and cache.exists():
         try:
@@ -270,41 +308,33 @@ def _identify_vision(path: Path, client: Any) -> list[DetectedAttachment]:
             pass
     units = build_units(path, "attachment", chunk_pages=max(1, s.gpt_vision_attachment_max_pages), max_pages=s.gpt_vision_attachment_max_pages)
     unit = units[0]  # identity documents & bundles: the first pages carry everything
-    prompt_tail = {"type": "input_text", "text": f"File: {path.name}\nReturn ONLY the JSON object."}
-    raw = call_json(
-        client,
-        system=_VISION_SYSTEM,
-        content=[*unit_blocks(unit), prompt_tail],
-        model=vision_model(),
-        effort=s.gpt_vision_effort,
-        max_tokens=4000,
-    )
+    text = ""
+    try:
+        text = text_layer.unit_text(unit)
+    except Exception:
+        logger.debug("text layer unavailable for %s", path.name, exc_info=True)
+    hinted = bool(text) and text_layer.usable(text)
+    content: list[dict[str, Any]] = [*unit_blocks(unit)]
+    if hinted:
+        content.append({"type": "input_text", "text": text_layer.hint_block(text)})
+    content.append({"type": "input_text", "text": f"File: {path.name}\nReturn ONLY the JSON object."})
+    raw = call_json(client, system=_VISION_SYSTEM, content=content, model=vision_model(), effort=s.gpt_vision_effort, max_tokens=4000)
     dets = entries_from_raw(raw, path.name)
     if not dets:
         # An unclear scan or an obsolete template often reads as "other" at
         # low effort. One second look, thinking harder, before conceding.
         try:
-            retry = call_json(
-                client,
-                system=_VISION_SYSTEM,
-                content=[*unit_blocks(unit), prompt_tail],
-                model=vision_model(),
-                effort="high",
-                max_tokens=4000,
-            )
+            retry = call_json(client, system=_VISION_SYSTEM, content=content, model=vision_model(), effort="high", max_tokens=4000)
             dets = entries_from_raw(retry, path.name)
         except Exception:
             logger.debug("high-effort second look failed for %s", path.name, exc_info=True)
     if not dets:  # still unknown — let the filename try
         dets = [DetectedAttachment(file_name=path.name, doc_key=heuristic_doc_key(path.name))]
-    try:
-        from app.services.extraction.text_layer import unit_text
-
-        text = unit_text(unit)
-        for det in dets:
+    for det in dets:
+        if hinted:
             det.fields = witness_identity_fields(det.fields, text)
-    except Exception:
-        logger.debug("text-layer witness unavailable for %s", path.name, exc_info=True)
+        elif det.page:
+            det.fields = _scan_witness(path, det.page, unit.page_count, det.fields)
     if s.extraction_cache:
         try:
             _CACHE_DIR.mkdir(parents=True, exist_ok=True)
