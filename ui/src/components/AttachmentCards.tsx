@@ -87,7 +87,9 @@ export function AttachmentCards({ detected, claim }: { detected: DetectedAttachm
             .filter(([k]) => d.fields[k])
             .map(([k, l]) => ({ label: pick(l.en, l.ar), value: d.fields[k] }))
           return (
-            <div key={d.file_name} className="rounded-lg border border-border p-3">
+            // A bundle scan yields several documents from ONE file — the key
+            // and the page badge tell them apart.
+            <div key={`${d.file_name}#${d.doc_key}#${d.page ?? 0}`} className="rounded-lg border border-border p-3">
               <div className="flex items-start gap-2">
                 {known ? (
                   <FileCheck2 className="text-ok mt-0.5 size-4 shrink-0" />
@@ -96,8 +98,18 @@ export function AttachmentCards({ detected, claim }: { detected: DetectedAttachm
                 )}
                 <div className="min-w-0 flex-1">
                   <div className={cn("text-sm font-medium", !known && "text-warn")}>{pick(label.en, label.ar)}</div>
-                  <div className="text-muted-foreground truncate text-xs" dir="ltr">
-                    {d.file_name}
+                  <div className="text-muted-foreground flex items-center gap-1.5 text-xs">
+                    <span className="truncate" dir="ltr">
+                      {d.file_name}
+                    </span>
+                    {!!d.page && (
+                      <span
+                        className="bg-secondary shrink-0 rounded px-1 tabular-nums"
+                        title={t("Page where this document was identified", "الصفحة التي تم التعرف فيها على المستند")}
+                      >
+                        {t("p.", "ص")} {d.page}
+                      </span>
+                    )}
                   </div>
                 </div>
                 {claim && fileIndex(d) !== -1 && (

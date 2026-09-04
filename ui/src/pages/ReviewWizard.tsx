@@ -1408,6 +1408,7 @@ export function ReviewWizard({ existing, initialRun }: { existing?: Claim; initi
                             ? t("Covered by the contract & BoQ document (step 2)", "مشمول بمستند العقد وجدول الكميات (الخطوة ٢)")
                             : det
                               ? det.file_name +
+                                (det.page ? ` (${t("p.", "ص")} ${det.page})` : "") +
                                 (ident ? ` — ${ident}` : "") +
                                 (det.fields.expiry_date ? ` · ${t("valid until", "صالحة حتى")} ${det.fields.expiry_date}` : "")
                               : t("Awaiting upload", "بانتظار الرفع")}
