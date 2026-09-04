@@ -583,11 +583,15 @@ def update_submission(
     except (json.JSONDecodeError, ValueError) as exc:
         raise HTTPException(status_code=422, detail=f"Bad penalties/attachments payload: {exc}") from exc
 
-    # Vendor-file documents: stage each upload under its detected type and
-    # derive the ERP attachment list from the detections — the completeness
-    # gate then validates what the agent actually SAW, not a checkbox.
+    # Vendor-file documents: the detection list the reviewer submits IS the
+    # vendor file. A listed file uploaded now is (re)staged; a listed file
+    # not uploaded keeps the copy staged by an earlier submission (the
+    # reviewer replaced one certificate and kept the rest); a staged file no
+    # longer listed was removed. The ERP attachment list derives from the
+    # detections — the completeness gate validates what the agent actually
+    # SAW, not a checkbox.
     real_docs = [u for u in attachment_docs if u.filename]
-    if real_docs:
+    if real_docs or detected_attachments is not None:
         from app.services.extraction.attachments import heuristic_doc_key
 
         try:
@@ -601,9 +605,15 @@ def update_submission(
         by_name: dict[str, list[DetectedAttachment]] = {}
         for d in detected:
             by_name.setdefault(d.file_name, []).append(d)
+        uploaded = {u.filename for u in real_docs}
+        kept = {submissions.staged_name(n) for n in by_name if n not in uploaded}
+        submissions.drop_files(claim, lambda f: f.doc_type.startswith("attachment") and Path(f.path).name not in kept)
+        staged = {Path(f.path).name for f in claim.source_files if f.doc_type.startswith("attachment")}
 
-        submissions.drop_files(claim, lambda f: f.doc_type.startswith("attachment"))
         final: list[DetectedAttachment] = []
+        for name, dets in by_name.items():
+            if name not in uploaded and submissions.staged_name(name) in staged:
+                final.extend(dets)  # kept from an earlier submission, its file still on disk
         for upload in real_docs:
             dets = by_name.get(upload.filename or "") or [
                 DetectedAttachment(file_name=upload.filename or "file", doc_key=heuristic_doc_key(upload.filename or ""))

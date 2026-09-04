@@ -480,13 +480,19 @@ export function ReviewWizard({ existing, initialRun }: { existing?: Claim; initi
         if (stepNo === 5) {
           // The attachment list is DERIVED from what the agent identified in
           // the uploads (plus the step-2 contract/BoQ) — not from checkboxes.
-          if (attachFiles.length) {
-            fd.append("detected_attachments", JSON.stringify(attachDetections))
-            for (const f of attachFiles) fd.append("attachment_docs", f)
-          }
+          // The whole list travels on every step-5 run: a document kept from
+          // an earlier submission stays staged server-side, one removed here
+          // is dropped there, and only new picks are uploaded.
+          fd.append("detected_attachments", JSON.stringify(attachDetections))
+          for (const f of attachFiles) fd.append("attachment_docs", f)
           for (const f of otherFiles) fd.append("other", f)
         }
         current = await api.update(current.id, fd)
+        if (stepNo === 5) {
+          // Now staged: later runs keep these by name instead of re-uploading.
+          setAttachFiles([])
+          setAttachDetections(current.documents.detected_attachments)
+        }
       }
       // ERP-sourced claims skip the update — their data is the ERP's.
       setClaim(current)

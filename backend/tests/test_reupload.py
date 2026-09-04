@@ -1,6 +1,7 @@
 """Re-uploading a document on a wizard step must replace the previous one —
 record and staged file — so the next run reads only the new document."""
 
+import json
 import shutil
 import uuid
 
@@ -78,6 +79,53 @@ def test_reupload_replaces_slot_and_stale_file(monkeypatch):
     # Only the live files remain on disk.
     names = sorted(p.name for p in (upload_dir / cid).iterdir())
     assert names == ["combined.pdf", "dn.pdf", "inv_v2.pdf", "o2.pdf"]
+    shutil.rmtree(upload_dir.parent, ignore_errors=True)
+
+
+def test_partial_reupload_keeps_the_rest_of_the_vendor_file(monkeypatch):
+    """VRM-900001 retest: on "adjust and rerun" the reviewer replaced ONE
+    attachment and kept the others — the run must still see the whole vendor
+    file, and a document removed from the list goes even with no upload."""
+    upload_dir = submissions.PROJECT_ROOT / "backend" / ".test_uploads" / uuid.uuid4().hex
+    monkeypatch.setattr(submissions, "UPLOAD_DIR", upload_dir)
+    client = TestClient(app)
+    pdf = "application/pdf"
+    cid = client.post("/api/submissions", files=[("invoice", ("inv.pdf", b"i", pdf))]).json()["id"]
+
+    def det(name: str, key: str, **fields: str) -> dict:
+        return {"file_name": name, "doc_key": key, "fields": fields, "page": 1}
+
+    first = [
+        det("award (1).pdf", "award letter", reference_no="0000"),
+        det("cr.pdf", "commercial registration", cr_number="1010204631"),
+        det("zakat.pdf", "zakat certificate"),
+    ]
+    claim = client.post(
+        f"/api/submissions/{cid}",
+        data={"detected_attachments": json.dumps(first, ensure_ascii=False)},
+        files=[("attachment_docs", (d["file_name"], b"x", pdf)) for d in first],
+    ).json()
+    assert claim["documents"]["attachments"] == ["award letter", "commercial registration", "zakat certificate"]
+
+    # Replace the award letter only; the other two are listed but not re-sent.
+    second = [det("award (1).pdf", "award letter", reference_no="2611903"), first[1], first[2]]
+    claim = client.post(
+        f"/api/submissions/{cid}",
+        data={"detected_attachments": json.dumps(second, ensure_ascii=False)},
+        files=[("attachment_docs", ("award (1).pdf", b"y", pdf))],
+    ).json()
+    assert claim["documents"]["attachments"] == ["award letter", "commercial registration", "zakat certificate"]
+    assert [d["file_name"] for d in claim["documents"]["detected_attachments"]] == ["cr.pdf", "zakat.pdf", "award (1).pdf"]
+    assert (upload_dir / cid / "award _1_.pdf").read_bytes() == b"y"  # the new copy, under its staged name
+    assert sorted(p.name for p in (upload_dir / cid).iterdir()) == ["award _1_.pdf", "cr.pdf", "inv.pdf", "zakat.pdf"]
+
+    # Remove one without uploading anything: the list alone drives the file.
+    claim = client.post(
+        f"/api/submissions/{cid}",
+        data={"detected_attachments": json.dumps(second[:2], ensure_ascii=False)},
+    ).json()
+    assert claim["documents"]["attachments"] == ["award letter", "commercial registration"]
+    assert not (upload_dir / cid / "zakat.pdf").exists()
     shutil.rmtree(upload_dir.parent, ignore_errors=True)
 
 

@@ -35,6 +35,12 @@ def _safe_name(filename: str) -> str:
     return re.sub(r"[^\w.\-؀-ۿ ]", "_", name) or "file"
 
 
+def staged_name(filename: str) -> str:
+    """The basename an upload is stored under — what a detection's display
+    name must be mapped through to find its file on a later submission."""
+    return _safe_name(filename)
+
+
 def stage_file(claim_id: str, upload: UploadFile, doc_type: str) -> ClaimFile:
     dest_dir = UPLOAD_DIR / claim_id
     dest_dir.mkdir(parents=True, exist_ok=True)
