@@ -55,6 +55,7 @@ _IDENTIFIER_FIELDS = {
     "coc": ("coc_no", "invoice_ref", "contract_no", "award_letter_no"),
     "receipt": ("receipt_no",),
     "contract": ("contract_no",),
+    "change_orders": ("co_no", "contract_no", "po_no"),  # a LIST section: every order is witnessed
 }
 _MIN_ID_LEN = 5  # shorter identifiers are too easy to "find" by accident
 _LONG_ID_LEN = 10  # a 10-digit CR or 15-digit VAT number: long enough that two wrong digits still name one printed run
@@ -319,16 +320,65 @@ def invoice_consistent(inv: dict[str, Any]) -> bool | None:
     return all(checks)
 
 
-def coc_consistent(coc: dict[str, Any]) -> bool | None:
-    """The COC restates the claim as net + VAT = total (and VAT = 15% of
-    net); True/False when at least one of those can be checked, None when
-    the print carries only the total."""
+def _coc_claim_checks(coc: dict[str, Any]) -> list[bool]:
     net, vat, total = _f(coc.get("claim_net")), _f(coc.get("vat_amount")), _f(coc.get("claim_amount"))
     checks: list[bool] = []
     if net > 0 and vat > 0 and total > 0:
         checks.append(_close(net + vat, total))
     if net > 0 and vat > 0:
         checks.append(_close(vat, net * _VAT_RATE, max(_AMOUNT_TOL, net * 0.001)))
+    return checks
+
+
+def _coc_change_checks(coc: dict[str, Any]) -> list[bool]:
+    contract, change, final = _f(coc.get("contract_value_with_vat")), _f(coc.get("change_order_value")), _f(coc.get("final_contract_value_with_vat"))
+    if contract > 0 and final > 0 and change != 0:
+        # The printed change value may be signed or absolute, incl. or excl.
+        # VAT (a client question): any of those readings adding up counts.
+        return [any(_close(contract + c, final) for c in (change, -change, change * (1 + _VAT_RATE), -change * (1 + _VAT_RATE)))]
+    return []
+
+
+def _verdict(checks: list[bool]) -> bool | None:
+    return all(checks) if checks else None
+
+
+def coc_claim_consistent(coc: dict[str, Any]) -> bool | None:
+    """The COC restates the claim as net + VAT = total (and VAT = 15% of
+    net); True/False when at least one of those can be checked, None when
+    the print carries only the total."""
+    return _verdict(_coc_claim_checks(coc))
+
+
+def coc_change_consistent(coc: dict[str, Any]) -> bool | None:
+    """The COC's change-order fields: contract value + change value = final
+    value; None when the print carries no change value."""
+    return _verdict(_coc_change_checks(coc))
+
+
+def coc_consistent(coc: dict[str, Any]) -> bool | None:
+    """Both COC arithmetic groups at once (the claim restatement and the
+    change-order fields); None when neither can be checked."""
+    return _verdict(_coc_claim_checks(coc) + _coc_change_checks(coc))
+
+
+def change_order_consistent(co: dict[str, Any]) -> bool | None:
+    """A change order prints its value excl. and incl. VAT (15% apart), the
+    contract value after the change the same way, and — when both pairs are
+    printed — the same original value is implied on both sides (new − change,
+    excl. and incl. VAT, 15% apart). True/False when at least one of those
+    can be checked, None when the print carries too little."""
+    base, total = _f(co.get("amount_base")), _f(co.get("amount_with_vat"))
+    new_base, new_total = _f(co.get("new_contract_value_base")), _f(co.get("new_contract_value_with_vat"))
+    checks: list[bool] = []
+    if base > 0 and total > 0:
+        checks.append(_close(total, base * (1 + _VAT_RATE), max(_AMOUNT_TOL, base * 0.001)))
+    if new_base > 0 and new_total > 0:
+        checks.append(_close(new_total, new_base * (1 + _VAT_RATE), max(_AMOUNT_TOL, new_base * 0.001)))
+    if base > 0 and total > 0 and new_base > 0 and new_total > 0:
+        sign = -1.0 if co.get("direction") == "decrease" else 1.0
+        old_base, old_total = new_base - sign * base, new_total - sign * total
+        checks.append(_close(old_total, old_base * (1 + _VAT_RATE), max(_AMOUNT_TOL, abs(old_base) * 0.001)))
     if not checks:
         return None
     return all(checks)
@@ -352,17 +402,20 @@ def reconcile(docs: dict[str, Any], text: str) -> list[str]:
     changed: list[str] = []
 
     for section, fields in _IDENTIFIER_FIELDS.items():
-        doc = docs.get(section)
-        if not isinstance(doc, dict):
-            continue
-        for f in fields:
-            cur = doc.get(f)
-            if not isinstance(cur, str) or len(normalize(cur)) < _MIN_ID_LEN or contains_identifier(norm, cur):
+        block = docs.get(section)
+        items = block if isinstance(block, list) else [block]  # a list section: every item is witnessed
+        for i, doc in enumerate(items):
+            if not isinstance(doc, dict):
                 continue
-            alt = near_identifier(norm, cur)
-            if alt and alt != normalize(cur):
-                doc[f] = _restyle(cur, alt)
-                changed.append(f"{section}.{f}: {cur!r} -> {doc[f]!r}")
+            label = f"{section}[{i}]" if isinstance(block, list) else section
+            for f in fields:
+                cur = doc.get(f)
+                if not isinstance(cur, str) or len(normalize(cur)) < _MIN_ID_LEN or contains_identifier(norm, cur):
+                    continue
+                alt = near_identifier(norm, cur)
+                if alt and alt != normalize(cur):
+                    doc[f] = _restyle(cur, alt)
+                    changed.append(f"{label}.{f}: {cur!r} -> {doc[f]!r}")
 
     inv = docs.get("invoice")
     if isinstance(inv, dict):
@@ -373,6 +426,28 @@ def reconcile(docs: dict[str, Any], text: str) -> list[str]:
     con = docs.get("contract")
     if isinstance(con, dict):
         changed += _reconcile_contract(con, norm)
+    for i, co in enumerate(docs.get("change_orders") or []):
+        if isinstance(co, dict):
+            changed += _reconcile_change_order(co, norm, i)
+    return changed
+
+
+def _reconcile_change_order(co: dict[str, Any], norm: str, index: int) -> list[str]:
+    """Same gate as the COC header: only a change order whose printed
+    excl / incl-VAT pairs do not agree as read, and only the single
+    near-variant that makes them agree."""
+    changed: list[str] = []
+    if change_order_consistent(co) is not False:
+        return changed
+    for k in ("amount_with_vat", "amount_base", "new_contract_value_with_vat", "new_contract_value_base"):
+        cur = _f(co.get(k))
+        if cur <= 0 or contains_amount(norm, cur):
+            continue
+        repairs = [alt for alt in near_amounts(norm, cur) if change_order_consistent({**co, k: alt}) is True]
+        if len(repairs) == 1:
+            changed.append(f"change_orders[{index}].{k}: {cur!r} -> {repairs[0]!r}")
+            co[k] = repairs[0]
+            break
     return changed
 
 
@@ -417,21 +492,28 @@ def _restyle(original: str, alt: str) -> str:
 
 
 def _reconcile_coc(coc: dict[str, Any], norm: str) -> list[str]:
-    """Same gate as the invoice header: only a COC whose printed net + VAT
-    + total do not add up as read, and only the single near-variant that
-    makes them add up."""
+    """Same gate as the invoice header, on each arithmetic group of the COC
+    on its own: only a group whose printed figures do not add up as read
+    (net + VAT = total; contract value + change value = final value), and
+    only the single near-variant that makes them add up."""
     changed: list[str] = []
-    if coc_consistent(coc) is not False:
-        return changed
-    for k in ("claim_amount", "claim_net", "vat_amount"):
-        cur = _f(coc.get(k))
-        if cur <= 0 or contains_amount(norm, cur):
+    groups = (
+        (coc_claim_consistent, ("claim_amount", "claim_net", "vat_amount")),
+        (coc_change_consistent, ("final_contract_value_with_vat", "change_order_value", "contract_value_with_vat")),
+    )
+    for consistent, keys in groups:
+        if consistent(coc) is not False:
             continue
-        repairs = [alt for alt in near_amounts(norm, cur) if coc_consistent({**coc, k: alt}) is True]
-        if len(repairs) == 1:
-            changed.append(f"coc.{k}: {cur!r} -> {repairs[0]!r}")
-            coc[k] = repairs[0]
-            break
+        for k in keys:
+            cur = abs(_f(coc.get(k)))
+            if cur <= 0 or contains_amount(norm, cur):
+                continue
+            sign = -1.0 if _f(coc.get(k)) < 0 else 1.0  # a signed change value keeps its sign
+            repairs = [alt for alt in near_amounts(norm, cur) if consistent({**coc, k: sign * alt}) is True]
+            if len(repairs) == 1:
+                changed.append(f"coc.{k}: {coc.get(k)!r} -> {sign * repairs[0]!r}")
+                coc[k] = sign * repairs[0]
+                break
     return changed
 
 

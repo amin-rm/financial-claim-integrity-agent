@@ -37,6 +37,8 @@ def merge_erp(extracted: ClaimDocuments, claim: Claim) -> ClaimDocuments:
         extracted.boq = seeded.boq
     if extracted.contract is None:
         extracted.contract = seeded.contract
+    if not extracted.change_orders:
+        extracted.change_orders = seeded.change_orders
     extracted.penalties = seeded.penalties
     extracted.attachments = seeded.attachments
     extracted.detected_attachments = seeded.detected_attachments

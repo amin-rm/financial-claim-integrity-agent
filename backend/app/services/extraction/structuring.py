@@ -32,7 +32,8 @@ Organize only. If a value is absent, use null/empty — never invent.
 
 The files belong to ONE vendor payment claim and may include: the vendor's tax
 invoice (فاتورة ضريبية), a purchase order / contract with a bill of quantities
-or line items, a delivery note, a certificate of completion (محضر الإنجاز).
+or line items, a delivery note, a certificate of completion (محضر الإنجاز),
+a change order (أمر تغيير / خطاب تغيير / طلب تغيير) amending the contract.
 
 OUTPUT — return ONLY this JSON (no markdown fences, no commentary):
 {
@@ -46,6 +47,7 @@ OUTPUT — return ONLY this JSON (no markdown fences, no commentary):
     "coc_no": "", "coc_date": "", "claim_amount": 0.0, "claim_net": 0.0, "vat_amount": 0.0,
     "invoice_ref": "", "payment_no": 0, "claim_type": "periodic|final|",
     "contract_no": "", "contract_start_date": "", "contract_end_date": "", "contract_value_with_vat": 0.0,
+    "change_order_value": 0.0, "final_contract_value_with_vat": 0.0,
     "award_letter_no": "", "site_handover_date": "",
     "has_delay": true|false|null, "has_stoppage": true|false|null,
     "has_observations": true|false|null, "delay_days": 0
@@ -59,6 +61,13 @@ OUTPUT — return ONLY this JSON (no markdown fences, no commentary):
       "basis": "", "cap_percent": 0.0, "text_ar": "", "ref": "", "page": 0
     }]
   } | null,
+  "change_orders": [{
+    "co_no": "", "co_date": "YYYY-MM-DD if derivable, else as printed",
+    "contract_no": "", "po_no": "", "direction": "increase|decrease|",
+    "amount_base": 0.0, "amount_with_vat": 0.0,
+    "new_contract_value_base": 0.0, "new_contract_value_with_vat": 0.0,
+    "new_end_date": "YYYY-MM-DD if derivable, else as printed", "subject_ar": "", "page": 0
+  }],
   "receipt": {
     "receipt_no": "", "receipt_date": "",
     "lines": [{"item_code": "", "description_ar": "", "quantity": 0.0}]
@@ -104,6 +113,25 @@ RULES
   محضر استلام / إيصال استلام), if one is present: its number, date, and the
   RECEIVED quantity per line. Align item_code with the PO/invoice item numbers
   the same way as invoice lines. If no such document is present, set null.
+- "coc" also restates the contract's change-order fields when the print
+  carries them: change_order_value = قيمة طلب التغيير exactly as printed
+  (0.00 stays 0), final_contract_value_with_vat = قيمة العقد النهائية
+  (شامل الضريبة). 0 when absent.
+- "change_orders" = every CHANGE ORDER present (أمر تغيير, خطاب تغيير, طلب
+  تغيير, أمر تعديل, change / variation order) approving a change to the
+  contract: زيادة / إضافة أعمال (direction "increase"), تخفيض / حذف أعمال
+  (direction "decrease"), or a تمديد / extension of the term with no value
+  (direction ""). One letter may carry several orders — one entry each.
+  Per order: co_no as printed; co_date; contract_no / po_no = the contract,
+  award or purchase order it references, as printed; amount_base /
+  amount_with_vat = the change value excl. / incl. VAT as POSITIVE numbers
+  (the direction carries the sign), each only when printed as such;
+  new_contract_value_base / new_contract_value_with_vat = the contract value
+  AFTER the change when printed; new_end_date = the new completion date when
+  the order extends the term; subject_ar = موضوع أمر التغيير as printed;
+  page = the [[PAGE n]] marker the order sits under. A change order that
+  restates the ORIGINAL contract value is not a contract: leave "contract"
+  null and "boq" empty for it. Empty list when none is present.
 - Monetary values: plain numbers (no thousands separators, no currency).
 - Omit nothing that is printed; set null only for genuinely absent values.
 - If no invoice / no COC file is present, set that key to null.

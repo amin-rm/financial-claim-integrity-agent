@@ -61,10 +61,11 @@ whatever is absent is null / "" / [] / 0.
 The file may be: the vendor's tax invoice (فاتورة ضريبية); a purchase order or
 contract, possibly carrying a bill of quantities (جدول الكميات) or line items;
 a delivery note / receiving record (إشعار تسليم / محضر استلام); a certificate
-of completion (محضر الإنجاز). One file may hold several of these (a contract
-with its BoQ). Fill every section the pages actually contain; leave the rest
-null / empty. The caller's type hint says what the file is EXPECTED to be —
-report what you actually see.
+of completion (محضر الإنجاز); a change order (أمر تغيير / خطاب تغيير / طلب
+تغيير) amending the contract. One file may hold several of these (a contract
+with its BoQ; a letter carrying two change orders). Fill every section the
+pages actually contain; leave the rest null / empty. The caller's type hint
+says what the file is EXPECTED to be — report what you actually see.
 
 PAGE PROVENANCE — every "page" is the 1-based page number, counted within THE
 PAGES YOU WERE GIVEN, where that value is printed: the header page for a
@@ -84,6 +85,7 @@ OUTPUT — return ONLY this JSON (no markdown fences, no commentary):
     "coc_no": "", "coc_date": "", "claim_amount": 0.0, "claim_net": 0.0, "vat_amount": 0.0,
     "invoice_ref": "", "payment_no": 0, "claim_type": "periodic|final|",
     "contract_no": "", "contract_start_date": "", "contract_end_date": "", "contract_value_with_vat": 0.0,
+    "change_order_value": 0.0, "final_contract_value_with_vat": 0.0,
     "award_letter_no": "", "site_handover_date": "",
     "has_delay": true|false|null, "has_stoppage": true|false|null,
     "has_observations": true|false|null, "delay_days": 0, "page": 0
@@ -98,6 +100,13 @@ OUTPUT — return ONLY this JSON (no markdown fences, no commentary):
       "basis": "", "cap_percent": 0.0, "text_ar": "", "ref": "", "page": 0
     }]
   } | null,
+  "change_orders": [{
+    "co_no": "", "co_date": "YYYY-MM-DD if derivable, else as printed",
+    "contract_no": "", "po_no": "", "direction": "increase|decrease|",
+    "amount_base": 0.0, "amount_with_vat": 0.0,
+    "new_contract_value_base": 0.0, "new_contract_value_with_vat": 0.0,
+    "new_end_date": "YYYY-MM-DD if derivable, else as printed", "subject_ar": "", "page": 0
+  }],
   "receipt": {
     "receipt_no": "", "receipt_date": "", "page": 0,
     "lines": [{"item_code": "", "description_ar": "", "quantity": 0.0, "page": 0}]
@@ -162,9 +171,33 @@ RULES
   نوع المستخلص (دوري → "periodic", نهائي → "final"), contract_no =
   رقم التعميد / العقد, contract_start_date / contract_end_date =
   تاريخ التعميد / تاريخ نهاية التعميد (العقد), contract_value_with_vat =
-  قيمة التعميد / العقد شامل الضريبة, award_letter_no = رقم خطاب الترسية,
-  site_handover_date = تاريخ محضر تسليم الموقع / بداية الخدمة. A COC that
-  quotes the contract value is still not a contract: leave "contract" null.
+  قيمة التعميد / العقد شامل الضريبة, change_order_value = قيمة طلب التغيير
+  exactly as printed (0.00 stays 0; a negative figure keeps its sign),
+  final_contract_value_with_vat = قيمة العقد النهائية (شامل الضريبة),
+  award_letter_no = رقم خطاب الترسية, site_handover_date = تاريخ محضر تسليم
+  الموقع / بداية الخدمة. A COC that quotes the contract value is still not a
+  contract: leave "contract" null.
+- "change_orders" = every CHANGE ORDER present: a letter / order / request
+  (أمر تغيير, خطاب تغيير, طلب تغيير, أمر تعديل, change order, variation
+  order) approving a change to the contract — زيادة / إضافة أعمال / أعمال
+  إضافية (direction "increase"), تخفيض / حذف أعمال / إلغاء بنود (direction
+  "decrease"), or a تمديد / extension of the term with no value (direction
+  ""). One letter may carry several orders — one entry each, in printed
+  order. Per order: co_no = its number as printed; co_date; contract_no /
+  po_no = the contract, award or purchase order it references (رقم العقد /
+  التعميد / خطاب الترسية / أمر الشراء), each as printed; amount_base = the
+  change value EXCLUDING VAT and amount_with_vat = INCLUDING VAT, both as
+  POSITIVE numbers (the direction carries the sign), each only when printed
+  as such; new_contract_value_base / new_contract_value_with_vat = the
+  contract value AFTER the change (قيمة العقد بعد التعديل / القيمة الجديدة),
+  excl. / incl. VAT, when printed; new_end_date = the new completion date
+  when the order extends the term (تمديد حتى, الموعد الجديد للتسليم) —
+  YYYY-MM-DD if derivable, else as printed; an extension stated only in
+  days ("تمديد ٦٠ يوماً") goes verbatim into subject_ar; subject_ar =
+  موضوع أمر التغيير as printed. Page = the order's own page within THESE
+  pages. A change order that restates the ORIGINAL contract value is not a
+  contract: leave "contract" null and "boq" empty for it. Empty list when
+  no change order is present.
 - Monetary values: plain numbers (no thousands separators, no currency).
 - If no invoice / COC / contract / receipt is present in these pages, set
   that key to null. Omit nothing that is printed.
@@ -197,14 +230,25 @@ Return ONLY this JSON (no fences, no commentary):
   "invoice": {"invoice_no": "", "invoice_date": "YYYY-MM-DD if derivable, else as printed",
               "seller_vat_number": "", "total_with_vat": 0.0, "vat_amount": 0.0} | null,
   "coc": {"coc_no": "", "coc_date": "", "claim_amount": 0.0, "claim_net": 0.0, "vat_amount": 0.0,
-          "delay_days": 0, "invoice_ref": "", "contract_no": "", "contract_end_date": ""} | null,
+          "delay_days": 0, "invoice_ref": "", "contract_no": "", "contract_end_date": "",
+          "change_order_value": 0.0, "final_contract_value_with_vat": 0.0} | null,
   "receipt": {"receipt_no": "", "receipt_date": ""} | null,
-  "contract": {"contract_no": "", "start_date": "", "end_date": "", "value_base": 0.0, "value_with_vat": 0.0} | null
+  "contract": {"contract_no": "", "start_date": "", "end_date": "", "value_base": 0.0, "value_with_vat": 0.0} | null,
+  "change_orders": [{"co_no": "", "co_date": "", "amount_base": 0.0, "amount_with_vat": 0.0,
+                     "new_contract_value_base": 0.0, "new_contract_value_with_vat": 0.0, "new_end_date": ""}]
 }
 Set a section to null when the pages hold no such document (a tax invoice =
 فاتورة ضريبية; a COC = محضر الإنجاز; a receipt = إشعار تسليم / محضر استلام;
-a contract/PO = عقد / أمر شراء). A COC or invoice that merely QUOTES a
-contract number/value is not a contract — "contract" stays null there.
+a contract/PO = عقد / أمر شراء; a change order = أمر / خطاب / طلب تغيير —
+"change_orders" is an empty list when none is present, one entry per order
+when a letter carries several, co_no as printed). A COC, invoice or change
+order that merely QUOTES a contract number/value is not a contract —
+"contract" stays null there. coc.change_order_value is قيمة طلب التغيير
+exactly as printed (0.00 stays 0) and coc.final_contract_value_with_vat is
+قيمة العقد النهائية. A change order's amount_base / amount_with_vat are the
+change value excl. / incl. VAT as positive numbers, new_contract_value_* the
+contract value after the change, new_end_date the extended completion date
+when printed.
 seller_vat_number is the VAT registration number (الرقم الضريبي, 15 digits)
 — not the CR number (السجل التجاري). coc.claim_amount is the claim TOTAL
 INCLUDING VAT (إجمالي المطالبة / شامل الضريبة), never the pre-VAT amount or
@@ -217,20 +261,63 @@ never put the incl-VAT figure in value_base.
 """
 
 # Which (section, field) pairs the focused read overrides. Only header values —
-# lines, penalty clauses and BoQ rows stay with the full read.
+# lines, penalty clauses and BoQ rows stay with the full read. `change_orders`
+# is a LIST section: its items are matched to the full read's by number
+# (co_no) and the decision-critical figures of each verified — no extra call,
+# the list rides in the same focused read of the short change-order file.
 _KEY_FIELDS = {
     "invoice": ("invoice_no", "invoice_date", "seller_vat_number", "total_with_vat", "vat_amount"),
-    "coc": ("coc_no", "coc_date", "claim_amount", "claim_net", "vat_amount", "delay_days", "invoice_ref", "contract_no", "contract_end_date"),
+    "coc": (
+        "coc_no", "coc_date", "claim_amount", "claim_net", "vat_amount", "delay_days", "invoice_ref", "contract_no", "contract_end_date",
+        "change_order_value", "final_contract_value_with_vat",
+    ),
     "receipt": ("receipt_no", "receipt_date"),
     "contract": ("contract_no", "start_date", "end_date", "value_base", "value_with_vat"),
+    "change_orders": ("co_no", "co_date", "amount_base", "amount_with_vat", "new_contract_value_base", "new_contract_value_with_vat", "new_end_date"),
 }
+_LIST_KEY_SECTIONS = {"change_orders": "co_no"}  # list section -> the field items are matched by
+_MONEY_FIELDS = {
+    "total_with_vat", "vat_amount", "claim_amount", "claim_net", "value_base", "value_with_vat",
+    "change_order_value", "final_contract_value_with_vat",
+    "amount_base", "amount_with_vat", "new_contract_value_base", "new_contract_value_with_vat",
+}
+
+
+def _key_values(block: dict[str, Any], fields: tuple[str, ...]) -> dict[str, Any]:
+    """Typed, non-empty values of one focused-read block. A 0 is dropped like
+    an absence — deliberately also for the COC's قيمة طلب التغيير: a focused
+    read that emits 0 for a field it did not find must never overwrite a
+    printed change value with the client's failure signal; a printed 0.00
+    is what the full read (two passes, text layer) returns anyway."""
+    vals: dict[str, Any] = {}
+    for f in fields:
+        v = block.get(f)
+        if v in (None, "", 0, 0.0, []):
+            continue
+        if f in _MONEY_FIELDS:
+            try:  # "71,300.00" / "٧١٬٣٠٠" as printed → a number
+                v = float(str(v).translate(_AR_DIGITS).replace(",", "").replace("٬", "").replace(" ", ""))
+            except (TypeError, ValueError):
+                continue
+        elif f == "delay_days":
+            try:
+                v = int(v)
+            except (TypeError, ValueError):
+                continue
+        elif f.endswith("_date"):
+            v = normalize_date(str(v).strip())
+        else:
+            v = str(v).strip()
+        vals[f] = v
+    return vals
 
 
 def read_key_fields(unit: Unit, *, client: Any | None = None, text: str = "") -> dict[str, Any]:
     """The focused header read → {section: {field: value}} (validated types,
-    empties dropped). `text` is the unit's PDF text layer, shown as a hint
-    when it is usable (text_layer.usable): exact digits for a value the
-    model sees in the image."""
+    empties dropped; a list section → [{field: value}, …]). `text` is the
+    unit's PDF text layer, shown as a hint when it is usable
+    (text_layer.usable): exact digits for a value the model sees in the
+    image."""
     client = client or make_client()
     content: list[dict[str, Any]] = [*unit_blocks(unit)]
     if text and text_layer.usable(text):
@@ -242,60 +329,73 @@ def read_key_fields(unit: Unit, *, client: Any | None = None, text: str = "") ->
         content=content,
         model=vision_model(),
         effort=get_settings().gpt_vision_effort,
-        max_tokens=1500,
+        max_tokens=2000,
     )
     out: dict[str, Any] = {}
     for section, fields in _KEY_FIELDS.items():
         block = raw.get(section)
+        if section in _LIST_KEY_SECTIONS:
+            if not isinstance(block, list):
+                continue
+            items = [vals for it in block if isinstance(it, dict) and (vals := _key_values(it, fields)) and vals.get(_LIST_KEY_SECTIONS[section])]
+            if items:
+                out[section] = items
+            continue
         if not isinstance(block, dict):
             continue
-        vals: dict[str, Any] = {}
-        for f in fields:
-            v = block.get(f)
-            if v in (None, "", 0, 0.0, []):
-                continue
-            if f in ("total_with_vat", "vat_amount", "claim_amount", "claim_net", "value_base", "value_with_vat"):
-                try:
-                    v = float(v)
-                except (TypeError, ValueError):
-                    continue
-            elif f == "delay_days":
-                try:
-                    v = int(v)
-                except (TypeError, ValueError):
-                    continue
-            elif f.endswith("_date"):
-                v = normalize_date(str(v).strip())
-            else:
-                v = str(v).strip()
-            vals[f] = v
+        vals = _key_values(block, fields)
         if vals:
             out[section] = vals
     return out
 
 
+def _override(target: dict[str, Any], vals: dict[str, Any], label: str, changed: list[str]) -> None:
+    for f, v in vals.items():
+        # Same digits in another format ("2026-07-12" vs "12-07-2026",
+        # 1394950 vs 1394950.0) is agreement — keep the full read's
+        # (normalised) rendering. Only a real digit-level disagreement
+        # is overridden.
+        if _same(target.get(f), v):
+            continue
+        changed.append(f"{label}.{f}: {target.get(f)!r} -> {v!r}")
+        target[f] = v
+
+
 def apply_key_fields(read: dict[str, Any], key: dict[str, Any]) -> dict[str, Any]:
     """The focused values win over the full read's header fields — only for
     sections the full read also saw (a focused read never conjures a
-    document the full read found absent)."""
+    document the full read found absent). For the change-order list each
+    focused item lands on the full read's item with the same number; an
+    item the full read did not see is not added."""
     docs = read["docs"]
-    changed = []
+    changed: list[str] = []
     for section, vals in key.items():
         target = docs.get(section)
+        if section in _LIST_KEY_SECTIONS:
+            if not isinstance(target, list) or not isinstance(vals, list):
+                continue
+            match_on = _LIST_KEY_SECTIONS[section]
+            by_no = {_ident(it.get(match_on)): it for it in target if isinstance(it, dict) and _ident(it.get(match_on))}
+            for item in vals:
+                hit = by_no.get(_ident(item.get(match_on)))
+                if hit is None and len(target) == 1 and len(vals) == 1 and isinstance(target[0], dict):
+                    hit = target[0]  # one order in the file: the same order, its number read differently
+                if hit is not None:
+                    _override(hit, {f: v for f, v in item.items() if f != match_on or not hit.get(match_on)}, f"{section}[{item.get(match_on)}]", changed)
+            continue
         if not isinstance(target, dict):
             continue
-        for f, v in vals.items():
-            # Same digits in another format ("2026-07-12" vs "12-07-2026",
-            # 1394950 vs 1394950.0) is agreement — keep the full read's
-            # (normalised) rendering. Only a real digit-level disagreement
-            # is overridden.
-            if _same(target.get(f), v):
-                continue
-            changed.append(f"{section}.{f}: {target.get(f)!r} -> {v!r}")
-            target[f] = v
+        _override(target, vals, section, changed)
     if changed:
         logger.info("key-field verify corrected %s", "; ".join(changed))
     return read
+
+
+def _ident(value: Any) -> str:
+    """Identifier comparison form (digits + letters only, upper-case,
+    Arabic-Indic digits folded) — how two readings of the same printed
+    number are told to be the same."""
+    return re.sub(r"[^0-9A-Z؀-ۿ]+", "", str(value or "").translate(_AR_DIGITS).upper())
 
 
 @dataclass
@@ -686,11 +786,12 @@ def _coerce_codes(obj: Any) -> Any:
 _VAT = 1.15
 
 
-def _fix_contract_value(contract: Any) -> None:
+def _fix_contract_value(contract: Any, *, into: dict[str, Any] | None = None, keys: tuple[str, str] = ("value_base", "value_with_vat")) -> None:
     """Saudi VAT is a statutory 15%. When the reader put the SAME figure in
     both fields, or a base that is exactly the incl-VAT figure, the pre-VAT
     value is recovered arithmetically (23,115,000 → 20,100,000) instead of
-    becoming the ceiling every gate measures against."""
+    becoming the ceiling every gate measures against. `into` / `keys` apply
+    the same repair to another excl / incl-VAT pair (a change order's)."""
     if not isinstance(contract, dict):
         return
     try:
@@ -698,12 +799,61 @@ def _fix_contract_value(contract: Any) -> None:
         total = float(contract.get("value_with_vat") or 0)
     except (TypeError, ValueError):
         return
+    target = contract if into is None else into
+    k_base, k_total = keys
     if total > 0 and base > 0 and abs(base - total) < 1.0:
-        contract["value_base"] = round(total / _VAT, 2)
+        target[k_base] = round(total / _VAT, 2)
     elif total > 0 and base > total and abs(base - total * _VAT) < 1.0:
         # base > incl-VAT is impossible; base being exactly total×1.15 means
         # the reader swapped the fields — swap them back.
-        contract["value_base"], contract["value_with_vat"] = total, base
+        target[k_base], target[k_total] = total, base
+
+
+_INCREASE_WORDS = ("increase", "addition", "add", "زياد", "إضاف", "اضاف", "أعمال إضافية", "اعمال اضافية")
+_DECREASE_WORDS = ("decrease", "reduction", "reduce", "deduct", "omission", "omit", "delete", "تخفيض", "حذف", "إلغاء", "الغاء", "تقليص", "نقص", "خصم")
+
+
+def change_direction(value: Any, *amounts: Any) -> str:
+    """"increase" / "decrease" / "" from what the reader wrote in `direction`
+    — an Arabic word as often as the schema's token — with a negative amount
+    settling it as a decrease."""
+    text = str(value or "").strip().lower()
+    if text in ("increase", "decrease"):
+        return text
+    if any(w in text for w in _DECREASE_WORDS):
+        return "decrease"
+    if any(w in text for w in _INCREASE_WORDS):
+        return "increase"
+    if any(_num(a) < 0 for a in amounts):
+        return "decrease"
+    return ""
+
+
+def _fix_change_orders(rows: Any) -> list[Any]:
+    """Deterministic guards on each change order: the direction as a schema
+    token (the sign of a printed negative amount counts as "decrease"),
+    amounts positive, and the same one-figure / crossed-fields repair the
+    contract value gets on the incl / excl-VAT pair."""
+    if not isinstance(rows, list):
+        return []
+    out: list[Any] = []
+    for co in rows:
+        if not isinstance(co, dict):
+            continue
+        if not any(str(co.get(k) or "").strip() for k in ("co_no", "co_date", "subject_ar")) and not any(
+            _num(co.get(k)) for k in ("amount_base", "amount_with_vat", "new_contract_value_base", "new_contract_value_with_vat")
+        ) and not str(co.get("new_end_date") or "").strip():
+            continue  # an empty placeholder row
+        co["direction"] = change_direction(co.get("direction"), co.get("amount_base"), co.get("amount_with_vat"))
+        for k in ("amount_base", "amount_with_vat", "new_contract_value_base", "new_contract_value_with_vat"):
+            co[k] = abs(_num(co.get(k)))
+        _fix_contract_value({"value_base": co["amount_base"], "value_with_vat": co["amount_with_vat"]}, into=co, keys=("amount_base", "amount_with_vat"))
+        _fix_contract_value(
+            {"value_base": co["new_contract_value_base"], "value_with_vat": co["new_contract_value_with_vat"]},
+            into=co, keys=("new_contract_value_base", "new_contract_value_with_vat"),
+        )
+        out.append(co)
+    return out
 
 
 def validate_read(data: dict[str, Any], *, page_offset: int = 0) -> dict[str, Any]:
@@ -716,6 +866,7 @@ def validate_read(data: dict[str, Any], *, page_offset: int = 0) -> dict[str, An
     data["boq"] = _real_boq_rows(data.get("boq"))
     _fix_penalty_per(data.get("contract"))
     _fix_contract_value(data.get("contract"))
+    data["change_orders"] = _fix_change_orders(data.get("change_orders"))
     docs = ClaimDocuments.model_validate(data)
     anchors = {k: str(anchors_raw.get(k) or "").strip() for k in _ANCHOR_KEYS} if isinstance(anchors_raw, dict) else {}
     return {"docs": docs.model_dump(), "anchors": anchors}
@@ -844,7 +995,36 @@ def merge_reads(reads: list[dict[str, Any]]) -> dict[str, Any]:
                 anchors[k] = v
     docs = docs or ClaimDocuments().model_dump()
     docs["boq"] = dedupe_boq_codes(docs.get("boq") or [])
+    docs["change_orders"] = dedupe_change_orders(docs.get("change_orders") or [])
     return {"docs": docs, "anchors": anchors}
+
+
+def dedupe_change_orders(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """One change order per number: the same order read on both sides of a
+    chunk boundary, or uploaded twice (one letter per order AND the
+    combined letter), is one order. The fuller reading wins (more fields
+    filled), ties keep the first (page order); orders without a number
+    cannot be told apart and are all kept."""
+
+    def _filled(r: dict[str, Any]) -> int:
+        return sum(1 for k, v in r.items() if k not in ("page", "source_file") and v not in (None, "", 0, 0.0, []))
+
+    best: dict[str, dict[str, Any]] = {}
+    order: list[str | None] = []
+    unnumbered: list[dict[str, Any]] = []
+    for r in rows:
+        key = _ident(r.get("co_no"))
+        if not key:
+            unnumbered.append(r)
+            order.append(None)
+            continue
+        if key not in best:
+            best[key] = r
+            order.append(key)
+        elif _filled(r) > _filled(best[key]):
+            best[key] = r
+    it = iter(unnumbered)
+    return [best[k] if k is not None else next(it) for k in order]
 
 
 # ── consensus for short documents ────────────────────────────────────────────
@@ -863,7 +1043,7 @@ _DIGIT_RUN = re.compile(r"\d+")
 # Free-text fields: wording (and the digits inside a description like
 # "120*120", or a clause ref read RTL as ٣.٣.١ / ١.٣.٣) legitimately varies
 # between two correct reads. Never part of the agreement signature.
-_TEXT_KEYS = {"description_ar", "description_en", "text_ar", "basis", "seller_name_ar", "ref", "kind", "per", "unit", "source_file", "claim_type"}
+_TEXT_KEYS = {"description_ar", "description_en", "text_ar", "basis", "seller_name_ar", "ref", "kind", "per", "unit", "source_file", "claim_type", "subject_ar", "direction"}
 
 
 def _sig(obj: Any) -> Any:
@@ -908,6 +1088,8 @@ def _without_key_fields(docs: Any) -> Any:
     for section, val in docs.items():
         if section in _KEY_FIELDS and isinstance(val, dict):
             out[section] = {k: v for k, v in val.items() if k not in _KEY_FIELDS[section]}
+        elif section in _KEY_FIELDS and section in _LIST_KEY_SECTIONS and isinstance(val, list):
+            out[section] = [{k: v for k, v in it.items() if k not in _KEY_FIELDS[section]} if isinstance(it, dict) else it for it in val]
         else:
             out[section] = val
     return out
