@@ -124,12 +124,71 @@ class CocDoc(BaseModel):
     contract_value_with_vat: float = 0.0  # قيمة التعميد / العقد (شامل الضريبة); 0 = not printed
     award_letter_no: str = ""  # رقم خطاب الترسية
     site_handover_date: str = ""  # تاريخ محضر تسليم الموقع / بداية الخدمة
+    # The two change-order fields the D365 print carries: the value of the
+    # change request(s) logged against the contract and the contract value
+    # after them. 0 = not printed (a COC created before the change order was
+    # logged prints 0.00 and a stale final value — the client's reported
+    # failure, checked by three_way.coc_change_order).
+    change_order_value: float = 0.0  # قيمة طلب التغيير as printed (VAT basis unknown — see the rule)
+    final_contract_value_with_vat: float = 0.0  # قيمة العقد النهائية (شامل الضريبة)
     has_delay: bool | None = None  # هل هناك تأخير في تنفيذ الأعمال؟
     has_stoppage: bool | None = None  # هل يوجد إيقاف و إعادة استئناف؟
     has_observations: bool | None = None  # هل هناك ملاحظات على التنفيذ؟
     delay_days: int = 0
     page: int = 0  # 1-based page carrying the COC header; 0 = unknown
     source_file: str = ""  # staged file name the value was read from (a claim may hold several contract/BoQ files)
+
+
+_VAT_RATE = 0.15
+
+
+class ChangeOrderDoc(BaseModel):
+    """أمر التغيير (change order) as printed — an approved letter / order
+    amending the contract: more or less work (زيادة / تخفيض), a new
+    contract value, sometimes a new end date. Uploaded by the reviewer
+    (we have no D365 access to the change-requests log), it is the yardstick
+    the COC's printed change-order fields are measured against, and it
+    amends the ceiling every progress-payment check runs on.
+
+    ``amount_base`` / ``amount_with_vat`` are POSITIVE as printed; the
+    ``direction`` carries the sign. 0 = not printed. A change order that only
+    extends the term carries ``new_end_date`` and no amount."""
+
+    co_no: str = ""  # رقم أمر التغيير
+    co_date: str = ""
+    contract_no: str = ""  # the contract / award the order amends, as printed
+    po_no: str = ""  # the purchase order it references, as printed
+    direction: str = ""  # "increase" | "decrease" | ""
+    amount_base: float = 0.0  # change value EXCLUDING VAT, positive; 0 = not printed
+    amount_with_vat: float = 0.0  # change value INCLUDING VAT, positive; 0 = not printed
+    new_contract_value_base: float = 0.0  # contract value after the change, excl. VAT; 0 = not printed
+    new_contract_value_with_vat: float = 0.0  # contract value after the change, incl. VAT; 0 = not printed
+    new_end_date: str = ""  # the extended completion date, when the order extends the term
+    subject_ar: str = ""  # موضوع أمر التغيير, verbatim
+    page: int = 0  # 1-based page of the change-order document; 0 = unknown
+    source_file: str = ""  # staged file name the order was read from (one file may carry several orders)
+
+    def _sign(self) -> float:
+        return -1.0 if self.direction == "decrease" else 1.0
+
+    def base_value(self) -> float:
+        """The change value excl. VAT (derived from the incl-VAT figure at the
+        statutory 15% when only that one is printed); 0 = not readable."""
+        if self.amount_base > 0:
+            return self.amount_base
+        return round(self.amount_with_vat / (1 + _VAT_RATE), 2) if self.amount_with_vat > 0 else 0.0
+
+    def with_vat_value(self) -> float:
+        if self.amount_with_vat > 0:
+            return self.amount_with_vat
+        return round(self.amount_base * (1 + _VAT_RATE), 2) if self.amount_base > 0 else 0.0
+
+    def signed_base(self) -> float:
+        """The change value excl. VAT with its sign: negative for a decrease."""
+        return self._sign() * self.base_value()
+
+    def signed_with_vat(self) -> float:
+        return self._sign() * self.with_vat_value()
 
 
 class ReceiptLine(BaseModel):
@@ -194,7 +253,7 @@ class ClaimFile(BaseModel):
     """A source document file as staged from the ERP attachments.
 
     ``path`` is relative to the project root. ``doc_type`` is a hint for the
-    extractor (invoice | contract_boq | coc | delivery_note | other).
+    extractor (invoice | contract_boq | change_order | coc | delivery_note | other).
     """
 
     path: str
@@ -219,6 +278,10 @@ class ClaimDocuments(BaseModel):
     receipt: ReceiptDoc | None = None  # ERP-owned; None = not posted / not pulled
     boq: list[BoqLine] = Field(default_factory=list)
     contract: ContractDoc | None = None  # header of the contract/PO document
+    # Approved change orders on the contract (أوامر التغيير), read from the
+    # uploaded change-order documents; one file may carry several, several
+    # files may be uploaded; de-duplicated by co_no. Empty = none filed.
+    change_orders: list[ChangeOrderDoc] = Field(default_factory=list)
     penalties: list[Penalty] = Field(default_factory=list)
     attachments: list[str] = Field(default_factory=list)  # names as filed in ERP
     # Filled by the guided intake when the reviewer uploads the vendor-file

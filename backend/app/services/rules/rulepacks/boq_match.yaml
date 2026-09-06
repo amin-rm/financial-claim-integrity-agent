@@ -9,6 +9,25 @@ rules:
     severity: fail
     source: { doc: contract, ref: BoQ }
 
+  # Change orders (أوامر التغيير) uploaded with the claim amend the contract
+  # value and end date every ceiling / date check below runs on. Silent
+  # (not applicable) when none is filed.
+  - id: boq.change_order_amends_contract
+    title_en: Change orders reference this contract and amend its value
+    title_ar: أوامر التغيير تخص هذا العقد وتعدّل قيمته
+    check: change_order_amends_contract
+    severity: fail
+    source: { doc: contract, ref: "change order (أمر التغيير) — contract / PO reference" }
+
+  - id: boq.change_order_within_limits
+    title_en: Change orders within the statutory limits of the contract value
+    title_ar: أوامر التغيير ضمن الحدود النظامية لقيمة العقد
+    check: change_order_within_limits
+    severity: warn
+    # Citation to verify against the current GTPL text (see the change-order
+    # report): the +10% / −20% limits on contract amendments.
+    source: { doc: Government Tenders and Procurement Law, ref: "Art. 69 — change orders within +10% / −20% of the contract value" }
+
   - id: boq.cumulative_within_contract
     title_en: Cumulative claims within contract value
     title_ar: إجمالي المطالبات ضمن قيمة العقد

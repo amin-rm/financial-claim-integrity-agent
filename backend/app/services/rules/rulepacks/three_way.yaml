@@ -47,6 +47,17 @@ rules:
     severity: fail
     source: { doc: contract, ref: "contract value incl. VAT (قيمة التعميد)" }
 
+  # The client's ask, verbatim: "if a project has an أمر تغيير with a value,
+  # add a check whether the COC has included the value of the change or not".
+  # The COC prints قيمة طلب التغيير and قيمة العقد النهائية; both are measured
+  # against the change orders filed at step 2.
+  - id: three_way.coc_change_order
+    title_en: COC includes the change order value
+    title_ar: محضر الإنجاز يتضمن قيمة أمر التغيير
+    check: coc_change_order
+    severity: fail
+    source: { doc: SP-01-04-05-02, ref: "COC fields — قيمة طلب التغيير / قيمة العقد النهائية" }
+
   - id: three_way.coc_award_letter
     title_en: COC award letter number matches the filed award letter
     title_ar: رقم خطاب الترسية في المحضر يطابق الخطاب المرفق

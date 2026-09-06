@@ -22,7 +22,18 @@ from typing import Callable
 
 import yaml
 
-from app.domain.models import PenaltyTerm, Claim, ClaimType, ContractKind, DetectedAttachment, Finding, GateRun, RuleSource, Severity
+from app.domain.models import (
+    ChangeOrderDoc,
+    Claim,
+    ClaimType,
+    ContractKind,
+    DetectedAttachment,
+    Finding,
+    GateRun,
+    PenaltyTerm,
+    RuleSource,
+    Severity,
+)
 from app.services.validators import zatca_qr
 
 RULEPACK_DIR = Path(__file__).parent / "rulepacks"
@@ -209,6 +220,345 @@ def qr_phase2(claim: Claim, params: dict) -> CheckOutcome:
 
 
 # --------------------------------------------------------------------------
+# Change orders (أوامر التغيير) — the contract as amended
+# --------------------------------------------------------------------------
+# SDB's ask: a change order signed on the contract must be reflected on the
+# COC (قيمة طلب التغيير / قيمة العقد النهائية) — the failure they fear is a
+# COC created before the change was logged. With no D365 access the change
+# order enters as an uploaded document; from it every ceiling and date check
+# below runs on the AMENDED contract, and the COC's two printed fields are
+# measured against it (three_way.coc_change_order).
+
+_VAT = 1.15
+_CO_TOL = 1.0  # SAR — rounding on printed values
+
+
+@dataclass
+class AmendedContract:
+    """The contract as amended by the change orders filed with the claim.
+
+    ``original`` is the ORIGINAL base value (D365's قيمة العقد الأساسية —
+    ``Claim.contract_value`` keeps that meaning); ``value`` is the ceiling the
+    progress-payment checks run on once the applied orders are added (0 =
+    no contract value known). ``end_date`` is the latest extension among the
+    applied orders ("" = none). ``already_included``: the reviewer typed the
+    amended figure into the header (it equals the contract document's base +
+    the change orders), so nothing is added twice."""
+
+    original: float = 0.0
+    value: float = 0.0
+    end_date: str = ""
+    applied: list[ChangeOrderDoc] = field(default_factory=list)  # amend the contract (matched or unverifiable)
+    excluded: list[ChangeOrderDoc] = field(default_factory=list)  # reference another contract / PO
+    unverifiable: list[ChangeOrderDoc] = field(default_factory=list)  # no reference on one side (applied, warned)
+    unreadable: list[ChangeOrderDoc] = field(default_factory=list)  # no amount and no new end date (excluded, warned)
+    already_included: bool = False
+
+    @property
+    def total_base(self) -> float:
+        return round(sum(co.signed_base() for co in self.applied), 2)
+
+    @property
+    def total_with_vat(self) -> float:
+        return round(sum(co.signed_with_vat() for co in self.applied), 2)
+
+    @property
+    def valued(self) -> list[ChangeOrderDoc]:
+        """Applied orders that carry a value (an extension-only order does not)."""
+        return [co for co in self.applied if co.base_value() > 0]
+
+    @property
+    def amends_value(self) -> bool:
+        return bool(self.valued)
+
+    @property
+    def all(self) -> list[ChangeOrderDoc]:
+        return self.applied + self.excluded + self.unreadable
+
+
+def _ref_keys(*values: str) -> set[str]:
+    """Identifier keys (punctuation / case / RTL reading order aside) of the
+    printed references that name a contract."""
+    out: set[str] = set()
+    for v in values:
+        for variant in _bidi_variants(v or ""):
+            k = _ident_key(variant)
+            if k:
+                out.add(k)
+    return out
+
+
+def _claim_contract_refs(claim: Claim) -> set[str]:
+    """What this claim's file says the contract is: the header's PO and
+    project / contract numbers, the contract document's number, and the
+    contract number the COC (a D365 print for this claim) restates."""
+    contract, coc = claim.documents.contract, claim.documents.coc
+    return _ref_keys(
+        claim.po_no,
+        claim.project_no,
+        contract.contract_no if contract else "",
+        coc.contract_no if coc else "",
+    )
+
+
+def change_order_status(co: ChangeOrderDoc, claim_refs: set[str]) -> str:
+    """"matched" — names this contract / PO; "foreign" — names another one
+    (excluded); "unreadable" — no value and no new end date could be read
+    (excluded, verify the document); "unverifiable" — nothing to compare
+    (the order or the claim carries no reference): applied, with a warning
+    rather than an accusation."""
+    refs = _ref_keys(co.contract_no, co.po_no)
+    if refs and claim_refs and not (refs & claim_refs):
+        return "foreign"
+    if co.base_value() <= 0 and _parse_date(co.new_end_date) is None:
+        return "unreadable"
+    return "matched" if refs & claim_refs else "unverifiable"
+
+
+def amended_contract(claim: Claim) -> AmendedContract:
+    """The one place the amended contract value / end date are computed.
+    Change orders are de-duplicated by number (the same order uploaded twice
+    counts once), classified against the claim's contract references, and
+    the applied ones added to the header's ORIGINAL value — unless the
+    reviewer already typed the amended value (double-count guard)."""
+    am = AmendedContract(original=claim.contract_value, value=claim.contract_value)
+    orders = claim.documents.change_orders
+    if not orders:
+        return am
+    refs = _claim_contract_refs(claim)
+    seen: set[str] = set()
+    for co in orders:
+        key = _ident_key(co.co_no)
+        if key and key in seen:
+            continue
+        if key:
+            seen.add(key)
+        status = change_order_status(co, refs)
+        if status == "foreign":
+            am.excluded.append(co)
+        elif status == "unreadable":
+            am.unreadable.append(co)
+        else:
+            am.applied.append(co)
+            if status == "unverifiable":
+                am.unverifiable.append(co)
+    ends = [d for d in (_parse_date(co.new_end_date) for co in am.applied) if d is not None]
+    if ends:
+        am.end_date = max(ends).isoformat()
+    total = am.total_base
+    contract = claim.documents.contract
+    doc_base = contract.value_base if contract is not None else 0.0
+    if am.amends_value and claim.contract_value > 0 and doc_base > 0 and abs(total) > _CO_TOL and abs(claim.contract_value - (doc_base + total)) <= _CO_TOL:
+        # The header value already IS document base + change orders: the
+        # reviewer typed the amended figure. Use it as such, never add again.
+        am.already_included = True
+        am.original = doc_base
+        am.value = claim.contract_value
+    elif claim.contract_value > 0:
+        am.value = round(claim.contract_value + total, 2)
+    return am
+
+
+def _ceiling(claim: Claim) -> tuple[float, AmendedContract]:
+    """The contract value the progress-payment checks measure against: the
+    amended value once change orders with a value are applied, else the
+    header's."""
+    am = amended_contract(claim)
+    return (am.value if am.amends_value else claim.contract_value), am
+
+
+def _co_evidence(am: AmendedContract) -> dict:
+    """The keys an amended check adds to its evidence — only when change
+    orders with a value exist, so evidence without them is unchanged."""
+    if not am.amends_value:
+        return {}
+    return {"change_orders_total": am.total_base, "amended_contract_value": am.value if am.value > 0 else None}
+
+
+def _co_numbers(orders: list[ChangeOrderDoc]) -> str:
+    return ", ".join(co.co_no or "(unnumbered)" for co in orders)
+
+
+def _co_numbers_ar(orders: list[ChangeOrderDoc]) -> str:
+    return "، ".join(co.co_no or "(بدون رقم)" for co in orders)
+
+
+def _amended_note(am: AmendedContract) -> tuple[str, str]:
+    """(en, ar) sentence fragment naming the change orders applied — appended
+    to the detail of every check that ran on the amended value."""
+    if not am.amends_value:
+        return "", ""
+    if am.already_included:
+        return (
+            f" The contract value already includes change order(s) {_co_numbers(am.valued)} ({am.total_base:+,.2f}).",
+            f" قيمة العقد تتضمن مسبقاً أمر/أوامر التغيير {_co_numbers_ar(am.valued)} ({am.total_base:+,.2f}).",
+        )
+    return (
+        f" Contract value {am.original:,.2f} amended by change order(s) {_co_numbers(am.valued)} ({am.total_base:+,.2f}) to {am.value:,.2f}.",
+        f" قيمة العقد {am.original:,.2f} معدّلة بأمر/أوامر التغيير {_co_numbers_ar(am.valued)} ({am.total_base:+,.2f}) إلى {am.value:,.2f}.",
+    )
+
+
+def _co_entry(co: ChangeOrderDoc, applied: bool) -> dict:
+    """One evidence row per change order, in the vendor-file `_doc_entry`
+    shape (document / file / page name the row; the UI turns the file and
+    page into a locate button on the change-order document)."""
+    return {
+        "document": "change_order",
+        "file": co.source_file,
+        "page": co.page,
+        "co_no": co.co_no,
+        "co_date": co.co_date,
+        "direction": co.direction,
+        "amount_base": co.amount_base,
+        "amount_with_vat": co.amount_with_vat,
+        "new_contract_value_with_vat": co.new_contract_value_with_vat,
+        "new_end_date": co.new_end_date,
+        "applied": applied,
+    }
+
+
+def _co_describe(co: ChangeOrderDoc) -> tuple[str, str]:
+    """"CO-01 (increase +62,000.00 excl. VAT)" / Arabic — the order named the
+    way the finding text refers to it."""
+    no_en, no_ar = co.co_no or "(unnumbered)", co.co_no or "(بدون رقم)"
+    if co.base_value() > 0:
+        kind_en = "decrease" if co.direction == "decrease" else "increase"
+        kind_ar = "تخفيض" if co.direction == "decrease" else "زيادة"
+        return (
+            f"{no_en} ({kind_en} {co.signed_base():+,.2f} excl. VAT)",
+            f"{no_ar} ({kind_ar} {co.signed_base():+,.2f} بدون الضريبة)",
+        )
+    if co.new_end_date:
+        return f"{no_en} (extension to {co.new_end_date})", f"{no_ar} (تمديد حتى {co.new_end_date})"
+    return f"{no_en} (value not read)", f"{no_ar} (لم تُقرأ القيمة)"
+
+
+@check("change_order_amends_contract")
+def change_order_amends_contract(claim: Claim, params: dict) -> CheckOutcome:
+    """Every change order filed must reference THIS contract (contract or PO
+    number as the claim / contract document / COC names it) and carry a
+    readable value or extension. A foreign one is excluded from the amended
+    value and fails; an unreadable one is excluded and warns; one that cannot
+    be tied either way is applied and warns."""
+    am = amended_contract(claim)
+    if not am.all:
+        return CheckOutcome(ok=None, detail_en="No change order filed.", detail_ar="لا يوجد أمر تغيير مرفق.")
+    rows = [_co_entry(co, co in am.applied) for co in am.all]
+    evidence: dict = {"change_orders": rows, **_co_evidence(am)}
+    if am.end_date:
+        evidence["amended_end_date"] = am.end_date
+    problems_en: list[str] = []
+    problems_ar: list[str] = []
+    refs_en = ", ".join(v for v in (claim.po_no, claim.project_no) if v) or "—"
+    for co in am.excluded:
+        en, ar = _co_describe(co)
+        cited = " / ".join(v for v in (co.contract_no, co.po_no) if v)
+        problems_en.append(f"{en} references {cited}, not this contract ({refs_en}) — excluded")
+        problems_ar.append(f"{ar} يشير إلى {cited} وليس إلى هذا العقد ({refs_en}) — مستبعد")
+    for co in am.unreadable:
+        en, ar = _co_describe(co)
+        problems_en.append(f"{en}: no value or new end date could be read — verify the document; excluded")
+        problems_ar.append(f"{ar}: لم تُقرأ قيمة أو تاريخ نهاية جديد — تُراجع الوثيقة؛ مستبعد")
+    for co in am.unverifiable:
+        en, ar = _co_describe(co)
+        problems_en.append(f"{en}: neither the order nor the claim names a contract / PO number to tie them — applied, verify it belongs to this contract")
+        problems_ar.append(f"{ar}: لا يحمل الأمر ولا المطالبة رقم عقد / أمر شراء للربط بينهما — طُبّق، ويُتحقق من انتمائه لهذا العقد")
+    applied_en = ", ".join(_co_describe(co)[0] for co in am.applied)
+    applied_ar = "، ".join(_co_describe(co)[1] for co in am.applied)
+    summary_en = (
+        f"Applied to the contract: {applied_en}." if am.applied else "No change order could be applied."
+    ) + (_amended_note(am)[0] if am.applied else "")
+    summary_ar = (
+        f"طُبّق على العقد: {applied_ar}." if am.applied else "لم يُطبَّق أي أمر تغيير."
+    ) + (_amended_note(am)[1] if am.applied else "")
+    if am.end_date:
+        summary_en += f" Contract end extended to {am.end_date}."
+        summary_ar += f" مُدِّدت نهاية العقد حتى {am.end_date}."
+    if am.excluded:
+        return CheckOutcome(
+            ok=False,
+            detail_en="; ".join(problems_en) + ". " + summary_en,
+            detail_ar="؛ ".join(problems_ar) + ". " + summary_ar,
+            evidence=evidence,
+        )
+    if problems_en:
+        return CheckOutcome(
+            ok=False,
+            severity_override=Severity.warn,
+            detail_en="; ".join(problems_en) + ". " + summary_en,
+            detail_ar="؛ ".join(problems_ar) + ". " + summary_ar,
+            evidence=evidence,
+        )
+    return CheckOutcome(ok=True, detail_en=summary_en, detail_ar=summary_ar, evidence=evidence)
+
+
+@check("change_order_within_limits")
+def change_order_within_limits(claim: Claim, params: dict) -> CheckOutcome:
+    """Increases beyond 10% and decreases beyond 20% of the ORIGINAL contract
+    value exceed what the procurement law allows a contracting authority to
+    order — a warning to the reviewer, the orders still apply. Also carries
+    the double-count warning: the header value already includes them."""
+    am = amended_contract(claim)
+    if not am.amends_value:
+        return CheckOutcome(ok=None, detail_en="No change order with a value applied.", detail_ar="لا يوجد أمر تغيير ذو قيمة مطبّق.")
+    increases = round(sum(co.base_value() for co in am.valued if co.direction != "decrease"), 2)
+    decreases = round(sum(co.base_value() for co in am.valued if co.direction == "decrease"), 2)
+    up_pct = float(params.get("increase_percent", 10.0))
+    down_pct = float(params.get("decrease_percent", 20.0))
+    evidence: dict = {
+        "contract_value": am.original,
+        "increases_total": increases,
+        "decreases_total": decreases,
+        "amended_contract_value": am.value if am.value > 0 else None,
+        "already_included": am.already_included,
+    }
+    if am.original <= 0:
+        return CheckOutcome(
+            ok=None,
+            detail_en="No original contract value to measure the change orders against.",
+            detail_ar="لا توجد قيمة عقد أصلية لقياس أوامر التغيير عليها.",
+            evidence=evidence,
+        )
+    up_limit = round(am.original * up_pct / 100.0, 2)
+    down_limit = round(am.original * down_pct / 100.0, 2)
+    evidence["increase_limit"] = up_limit
+    evidence["decrease_limit"] = down_limit
+    problems_en: list[str] = []
+    problems_ar: list[str] = []
+    if increases > up_limit + _CO_TOL:
+        problems_en.append(f"increases total {increases:,.2f} exceed {up_pct:g}% of the original contract value ({up_limit:,.2f})")
+        problems_ar.append(f"إجمالي الزيادات {increases:,.2f} يتجاوز {up_pct:g}٪ من قيمة العقد الأصلية ({up_limit:,.2f})")
+    if decreases > down_limit + _CO_TOL:
+        problems_en.append(f"decreases total {decreases:,.2f} exceed {down_pct:g}% of the original contract value ({down_limit:,.2f})")
+        problems_ar.append(f"إجمالي التخفيضات {decreases:,.2f} يتجاوز {down_pct:g}٪ من قيمة العقد الأصلية ({down_limit:,.2f})")
+    if am.already_included:
+        problems_en.append(
+            f"the contract value on the claim ({claim.contract_value:,.2f}) already includes the change orders "
+            f"(contract document {am.original:,.2f} {am.total_base:+,.2f}) — the ceiling is not doubled"
+        )
+        problems_ar.append(
+            f"قيمة العقد في المطالبة ({claim.contract_value:,.2f}) تتضمن مسبقاً أوامر التغيير "
+            f"(مستند العقد {am.original:,.2f} {am.total_base:+,.2f}) — لن يُحتسب السقف مرتين"
+        )
+    ok = not problems_en
+    return CheckOutcome(
+        ok=ok,
+        detail_en=(
+            f"Change orders on the original value {am.original:,.2f}: increases {increases:,.2f} (limit {up_limit:,.2f}), decreases {decreases:,.2f} (limit {down_limit:,.2f}) — within the statutory limits."
+            if ok
+            else "; ".join(problems_en).capitalize() + "."
+        ),
+        detail_ar=(
+            f"أوامر التغيير على القيمة الأصلية {am.original:,.2f}: زيادات {increases:,.2f} (الحد {up_limit:,.2f})، تخفيضات {decreases:,.2f} (الحد {down_limit:,.2f}) — ضمن الحدود النظامية."
+            if ok
+            else "؛ ".join(problems_ar) + "."
+        ),
+        evidence=evidence,
+    )
+
+
+# --------------------------------------------------------------------------
 # BoQ / contract checks
 # --------------------------------------------------------------------------
 
@@ -253,7 +603,9 @@ def cumulative_within_contract(claim: Claim, params: dict) -> CheckOutcome:
     # against the ceiling. (Whether client contracts state the ceiling incl. or
     # excl. VAT is a POC-P01 question — this is the BoQ-consistent default.)
     cumulative = round(claim.cumulative_prior + claim.claim_amount_base, 2)
-    if claim.contract_value <= 0:
+    ceiling, am = _ceiling(claim)
+    note_en, note_ar = _amended_note(am)
+    if ceiling <= 0:
         # A zero header value means "not provided", not "the contract is worth
         # nothing" — failing against a fabricated ceiling would overstate what
         # the agent knows. Warn and route to the reviewer instead.
@@ -262,23 +614,25 @@ def cumulative_within_contract(claim: Claim, params: dict) -> CheckOutcome:
             severity_override=Severity.warn,
             detail_en=f"No contract value on the claim header — the {cumulative:,.2f} cumulative claims (excl. VAT) cannot be assessed against a ceiling.",
             detail_ar=f"لا توجد قيمة عقد في بيانات المطالبة — يتعذر التحقق من إجمالي المطالبات {cumulative:,.2f} (بدون الضريبة) مقابل سقف العقد.",
-            evidence={"cumulative_base": cumulative, "contract_value": None},
+            evidence={"cumulative_base": cumulative, "contract_value": None, **_co_evidence(am)},
         )
-    remaining = round(claim.contract_value - cumulative, 2)
-    ok = cumulative <= claim.contract_value + 0.01
+    remaining = round(ceiling - cumulative, 2)
+    ok = cumulative <= ceiling + 0.01
     return CheckOutcome(
         ok=ok,
         detail_en=(
-            f"Cumulative claimed (excl. VAT) {cumulative:,.2f} is within the contract value {claim.contract_value:,.2f} — the claim passes, with {remaining:,.2f} of the contract remaining."
+            f"Cumulative claimed (excl. VAT) {cumulative:,.2f} is within the contract value {ceiling:,.2f} — the claim passes, with {remaining:,.2f} of the contract remaining."
             if ok
-            else f"Cumulative claimed (excl. VAT) {cumulative:,.2f} exceeds the contract value {claim.contract_value:,.2f} by {-remaining:,.2f}."
-        ),
+            else f"Cumulative claimed (excl. VAT) {cumulative:,.2f} exceeds the contract value {ceiling:,.2f} by {-remaining:,.2f}."
+        )
+        + note_en,
         detail_ar=(
-            f"إجمالي المطالبات (بدون الضريبة) {cumulative:,.2f} ضمن قيمة العقد {claim.contract_value:,.2f} — المطالبة مقبولة ويتبقى {remaining:,.2f} من قيمة العقد."
+            f"إجمالي المطالبات (بدون الضريبة) {cumulative:,.2f} ضمن قيمة العقد {ceiling:,.2f} — المطالبة مقبولة ويتبقى {remaining:,.2f} من قيمة العقد."
             if ok
-            else f"إجمالي المطالبات (بدون الضريبة) {cumulative:,.2f} يتجاوز قيمة العقد {claim.contract_value:,.2f} بمقدار {-remaining:,.2f}."
-        ),
-        evidence={"cumulative_base": cumulative, "contract_value": claim.contract_value, "remaining": remaining},
+            else f"إجمالي المطالبات (بدون الضريبة) {cumulative:,.2f} يتجاوز قيمة العقد {ceiling:,.2f} بمقدار {-remaining:,.2f}."
+        )
+        + note_ar,
+        evidence={"cumulative_base": cumulative, "contract_value": claim.contract_value, "remaining": remaining, **_co_evidence(am)},
     )
 
 
@@ -328,32 +682,36 @@ def claim_type_consistent(claim: Claim, params: dict) -> CheckOutcome:
     """نوع المستخلص must agree with the payment history — reviewers reject for
     this verbatim ('تعديل نوع المستخلص لدوري'). Exact final settlement math is
     the separate final_claim_closes_contract check."""
+    ceiling, am = _ceiling(claim)
+    note_en, note_ar = _amended_note(am)
     if claim.claim_type is ClaimType.final:
-        if claim.contract_value <= 0:
+        if ceiling <= 0:
             return CheckOutcome(
                 ok=None,
                 detail_en="No contract value — whether this is really the final claim cannot be judged.",
                 detail_ar="لا توجد قيمة عقد — يتعذر الحكم على كون المطالبة نهائية.",
             )
-        shortfall = round(claim.contract_value - claim.cumulative_prior - claim.claim_amount_base, 2)
+        shortfall = round(ceiling - claim.cumulative_prior - claim.claim_amount_base, 2)
         if shortfall > 0.01:
             return CheckOutcome(
                 ok=False,
                 detail_en=(
                     f"Claim is typed 'final' but {shortfall:,.2f} of the contract value would remain unclaimed after it — "
                     "per the disbursement record this is not the final claim; change the claim type to 'periodic'."
-                ),
+                )
+                + note_en,
                 detail_ar=(
                     f"نوع المستخلص 'نهائي' بينما يتبقى {shortfall:,.2f} من قيمة العقد بعد هذه المطالبة — "
                     "وفق سجل الصرف ليست هذه الدفعة النهائية؛ يجب تعديل نوع المستخلص لدوري."
-                ),
-                evidence={"claim_type": claim.claim_type.value, "remaining_after_claim": shortfall, "contract_value": claim.contract_value},
+                )
+                + note_ar,
+                evidence={"claim_type": claim.claim_type.value, "remaining_after_claim": shortfall, "contract_value": claim.contract_value, **_co_evidence(am)},
             )
         return CheckOutcome(
             ok=True,
-            detail_en="Final claim type is consistent — the contract value is fully consumed.",
-            detail_ar="نوع المستخلص النهائي متسق — قيمة العقد مستنفدة بالكامل.",
-            evidence={"claim_type": claim.claim_type.value, "contract_value": claim.contract_value},
+            detail_en="Final claim type is consistent — the contract value is fully consumed." + note_en,
+            detail_ar="نوع المستخلص النهائي متسق — قيمة العقد مستنفدة بالكامل." + note_ar,
+            evidence={"claim_type": claim.claim_type.value, "contract_value": claim.contract_value, **_co_evidence(am)},
         )
     if claim.claim_type is ClaimType.first and claim.prior_payment_count > 0:
         return CheckOutcome(
@@ -364,18 +722,19 @@ def claim_type_consistent(claim: Claim, params: dict) -> CheckOutcome:
             detail_ar=f"نوع المستخلص 'دفعة أولى' رغم صرف {claim.prior_payment_count} دفعة/دفعات سابقة على هذا العقد — يجب تعديل نوع المستخلص لدوري.",
             evidence={"claim_type": claim.claim_type.value, "prior_payment_count": claim.prior_payment_count},
         )
-    remaining = round(claim.contract_value - claim.cumulative_prior - claim.claim_amount_base, 2)
+    remaining = round(ceiling - claim.cumulative_prior - claim.claim_amount_base, 2)
     # Exact closure only: an overshoot is cumulative_within_contract's failure,
     # not a typing problem.
-    if claim.contract_value > 0 and abs(remaining) <= 0.01:
+    if ceiling > 0 and abs(remaining) <= 0.01:
         return CheckOutcome(
             ok=False,
             severity_override=Severity.warn,
             detail_en=(
                 f"This claim consumes the full remaining contract value but is typed '{claim.claim_type.value}' — expected a final claim (مستخلص نهائي)."
-            ),
-            detail_ar="هذه المطالبة تستنفد كامل قيمة العقد المتبقية لكن نوعها ليس نهائياً — يُتوقع مستخلص نهائي.",
-            evidence={"claim_type": claim.claim_type.value, "remaining_after_claim": remaining, "contract_value": claim.contract_value},
+            )
+            + note_en,
+            detail_ar="هذه المطالبة تستنفد كامل قيمة العقد المتبقية لكن نوعها ليس نهائياً — يُتوقع مستخلص نهائي." + note_ar,
+            evidence={"claim_type": claim.claim_type.value, "remaining_after_claim": remaining, "contract_value": claim.contract_value, **_co_evidence(am)},
         )
     return CheckOutcome(
         ok=True,
@@ -390,15 +749,17 @@ def final_claim_closes_contract(claim: Claim, params: dict) -> CheckOutcome:
     if claim.claim_type is not ClaimType.final:
         return CheckOutcome(ok=None, detail_en="Not a final claim.", detail_ar="ليست دفعة نهائية.")
     cumulative = round(claim.cumulative_prior + claim.claim_amount_base, 2)
-    if claim.contract_value <= 0:
+    ceiling, am = _ceiling(claim)
+    note_en, note_ar = _amended_note(am)
+    if ceiling <= 0:
         return CheckOutcome(
             ok=False,
             severity_override=Severity.warn,
             detail_en="No contract value on the claim header — final settlement cannot be verified.",
             detail_ar="لا توجد قيمة عقد في بيانات المطالبة — يتعذر التحقق من الإقفال النهائي للعقد.",
-            evidence={"cumulative_base": cumulative, "contract_value": None},
+            evidence={"cumulative_base": cumulative, "contract_value": None, **_co_evidence(am)},
         )
-    difference = round(cumulative - claim.contract_value, 2)
+    difference = round(cumulative - ceiling, 2)
     if difference < -0.01:
         # A shortfall means it's not really the final claim — that's
         # claim_type_consistent's finding ('change the type to periodic').
@@ -409,14 +770,16 @@ def final_claim_closes_contract(claim: Claim, params: dict) -> CheckOutcome:
         detail_en=(
             f"Final claim: cumulative (excl. VAT) {cumulative:,.2f} equals the contract value — the contract closes out fully."
             if ok
-            else f"Final claim: cumulative (excl. VAT) {cumulative:,.2f} should equal contract value {claim.contract_value:,.2f} (difference {difference:+,.2f})."
-        ),
+            else f"Final claim: cumulative (excl. VAT) {cumulative:,.2f} should equal contract value {ceiling:,.2f} (difference {difference:+,.2f})."
+        )
+        + note_en,
         detail_ar=(
             f"دفعة نهائية: الإجمالي (بدون الضريبة) {cumulative:,.2f} يساوي قيمة العقد — العقد مُقفل بالكامل."
             if ok
-            else f"دفعة نهائية: الإجمالي (بدون الضريبة) {cumulative:,.2f} يجب أن يساوي قيمة العقد {claim.contract_value:,.2f} (الفارق {difference:+,.2f})."
-        ),
-        evidence={"cumulative_base": cumulative, "contract_value": claim.contract_value, "difference": difference},
+            else f"دفعة نهائية: الإجمالي (بدون الضريبة) {cumulative:,.2f} يجب أن يساوي قيمة العقد {ceiling:,.2f} (الفارق {difference:+,.2f})."
+        )
+        + note_ar,
+        evidence={"cumulative_base": cumulative, "contract_value": claim.contract_value, "difference": difference, **_co_evidence(am)},
     )
 
 
@@ -637,23 +1000,203 @@ def coc_payment_matches_claim(claim: Claim, params: dict) -> CheckOutcome:
 def coc_contract_value_matches(claim: Claim, params: dict) -> CheckOutcome:
     """قيمة التعميد / العقد (شامل الضريبة) on the COC vs the contract
     (its printed incl-VAT value, else the claim header's base value + 15%)."""
-    coc, contract = claim.documents.coc, claim.documents.contract
+    coc = claim.documents.coc
     if coc is None:
         return _NO_COC
     if coc.contract_value_with_vat <= 0:
         return CheckOutcome(ok=None, detail_en="The COC does not print the contract value.", detail_ar="لا يطبع المحضر قيمة العقد.")
-    if contract is not None and contract.value_with_vat > 0:
-        expected, src_en, src_ar = contract.value_with_vat, "contract document", "مستند العقد"
-    elif claim.contract_value > 0:
-        expected, src_en, src_ar = round(claim.contract_value * 1.15, 2), "claim header (base + 15% VAT)", "بيانات المطالبة (الأساس + 15٪)"
-    else:
+    am = amended_contract(claim)
+    expected, src_en, src_ar = _original_with_vat(claim, am)
+    if expected <= 0:
         return CheckOutcome(ok=None, detail_en="No contract value to compare against.", detail_ar="لا توجد قيمة عقد للمقارنة.")
+    evidence: dict = {"coc_value_with_vat": coc.contract_value_with_vat, "contract_value_with_vat": expected}
     ok = abs(coc.contract_value_with_vat - expected) <= 1.0
+    if not am.amends_value:
+        return CheckOutcome(
+            ok=ok,
+            detail_en=f"COC contract value {coc.contract_value_with_vat:,.2f} vs {expected:,.2f} per the {src_en}.",
+            detail_ar=f"قيمة العقد في المحضر {coc.contract_value_with_vat:,.2f} مقابل {expected:,.2f} وفق {src_ar}.",
+            evidence=evidence,
+        )
+    # With change orders the D365 print may restate the ORIGINAL contract
+    # value here (its final value is the separate قيمة العقد النهائية field,
+    # checked by coc_change_order) or the amended one — either is the
+    # contract's value; which one the report prints is a client question.
+    amended = round(expected + am.total_with_vat, 2)
+    evidence["change_orders_total_with_vat"] = am.total_with_vat
+    evidence["amended_contract_value_with_vat"] = amended
+    matches_amended = abs(coc.contract_value_with_vat - amended) <= 1.0
+    nos, nos_ar = _co_numbers(am.valued), _co_numbers_ar(am.valued)
     return CheckOutcome(
-        ok=ok,
-        detail_en=f"COC contract value {coc.contract_value_with_vat:,.2f} vs {expected:,.2f} per the {src_en}.",
-        detail_ar=f"قيمة العقد في المحضر {coc.contract_value_with_vat:,.2f} مقابل {expected:,.2f} وفق {src_ar}.",
-        evidence={"coc_value_with_vat": coc.contract_value_with_vat, "contract_value_with_vat": expected},
+        ok=ok or matches_amended,
+        detail_en=(
+            f"COC contract value {coc.contract_value_with_vat:,.2f} vs {expected:,.2f} per the {src_en}"
+            + (f" — the value before change order(s) {nos}; the amended value {amended:,.2f} is checked on the COC's final-value field." if ok else "")
+            + (f" — the value as amended by change order(s) {nos} ({am.total_with_vat:+,.2f} incl. VAT)." if matches_amended and not ok else "")
+            + (f"; neither the original nor the amended value ({amended:,.2f} after change order(s) {nos})." if not (ok or matches_amended) else "")
+        ),
+        detail_ar=(
+            f"قيمة العقد في المحضر {coc.contract_value_with_vat:,.2f} مقابل {expected:,.2f} وفق {src_ar}"
+            + (f" — القيمة قبل أمر/أوامر التغيير {nos_ar}؛ وتُفحص القيمة المعدّلة {amended:,.2f} في حقل القيمة النهائية بالمحضر." if ok else "")
+            + (f" — القيمة المعدّلة بأمر/أوامر التغيير {nos_ar} ({am.total_with_vat:+,.2f} شامل الضريبة)." if matches_amended and not ok else "")
+            + (f"؛ لا تطابق القيمة الأصلية ولا المعدّلة ({amended:,.2f} بعد أمر/أوامر التغيير {nos_ar})." if not (ok or matches_amended) else "")
+        ),
+        evidence=evidence,
+    )
+
+
+def _original_with_vat(claim: Claim, am: AmendedContract) -> tuple[float, str, str]:
+    """The ORIGINAL contract value incl. VAT: the contract document's printed
+    figure, else the original base + statutory 15%. (value, source_en,
+    source_ar); 0 when nothing is known."""
+    contract = claim.documents.contract
+    if contract is not None and contract.value_with_vat > 0:
+        return contract.value_with_vat, "contract document", "مستند العقد"
+    if am.original > 0:
+        return round(am.original * _VAT, 2), "claim header (base + 15% VAT)", "بيانات المطالبة (الأساس + 15٪)"
+    return 0.0, "", ""
+
+
+@check("coc_change_order")
+def coc_change_order(claim: Claim, params: dict) -> CheckOutcome:
+    """The client's check: the COC's printed قيمة طلب التغيير must equal the
+    change orders filed on the contract, and its قيمة العقد النهائية the
+    original value plus those changes. The VAT basis of the printed change
+    value is unknown (client question): the incl-VAT sum is accepted first,
+    then the excl-VAT sum; `basis` in the evidence records which matched."""
+    coc = claim.documents.coc
+    if coc is None:
+        return _NO_COC
+    am = amended_contract(claim)
+    orders = am.valued
+    printed = coc.change_order_value
+    if not orders:
+        if printed > 0:
+            return CheckOutcome(
+                ok=False,
+                severity_override=Severity.warn,
+                detail_en=(
+                    f"The COC prints a change order value of {printed:,.2f} but no change order with a value is filed with the claim — "
+                    "upload the change order so it can be checked against the COC."
+                ),
+                detail_ar=(
+                    f"يطبع محضر الإنجاز قيمة طلب تغيير {printed:,.2f} بينما لا يوجد أمر تغيير ذو قيمة مرفق بالمطالبة — "
+                    "يُرفق أمر التغيير ليُطابَق مع المحضر."
+                ),
+                evidence={"coc_change_order_value": printed, "coc_final_contract_value": coc.final_contract_value_with_vat},
+            )
+        return CheckOutcome(ok=None, detail_en="No change order to check the COC against.", detail_ar="لا يوجد أمر تغيير لمطابقته مع المحضر.")
+    if printed == 0 and coc.final_contract_value_with_vat <= 0:
+        # The print carries neither field (an older report layout, or a
+        # scan the reader could not fully read): nothing to compare.
+        return CheckOutcome(ok=None, detail_en="The COC does not print the change order fields.", detail_ar="لا يطبع المحضر حقول طلب التغيير.")
+    sum_with_vat, sum_base = am.total_with_vat, am.total_base
+    original_with_vat, _, _ = _original_with_vat(claim, am)
+    expected_final = round(original_with_vat + sum_with_vat, 2) if original_with_vat > 0 else 0.0
+    nos, nos_ar = _co_numbers(orders), _co_numbers_ar(orders)
+    evidence: dict = {
+        "coc_change_order_value": printed,
+        "coc_final_contract_value": coc.final_contract_value_with_vat,
+        "change_orders_total_with_vat": sum_with_vat,
+        "change_orders_total": sum_base,
+        "expected_final_contract_value_with_vat": expected_final,
+        "basis": None,
+        "change_orders": [_co_entry(co, True) for co in orders],
+    }
+    listing_en = "; ".join(f"{_co_describe(co)[0]}, {co.signed_with_vat():+,.2f} incl. VAT" for co in orders)
+    listing_ar = "؛ ".join(f"{_co_describe(co)[1]}، {co.signed_with_vat():+,.2f} شامل الضريبة" for co in orders)
+
+    if printed == 0:
+        # The client's case: the change order is signed, the COC was created
+        # without it — change value 0.00, final value stale.
+        return CheckOutcome(
+            ok=False,
+            detail_en=(
+                f"The COC prints change order value 0.00"
+                + (f" and final contract value {coc.final_contract_value_with_vat:,.2f}" if coc.final_contract_value_with_vat > 0 else "")
+                + f", but change order(s) {nos} are approved on this contract ({listing_en}) — the COC was issued without the change order. "
+                + f"Expected change value {sum_with_vat:,.2f} incl. VAT ({sum_base:,.2f} excl. VAT)"
+                + (f" and final contract value {expected_final:,.2f}." if expected_final else ".")
+            ),
+            detail_ar=(
+                f"يطبع محضر الإنجاز قيمة طلب التغيير 0.00"
+                + (f" وقيمة العقد النهائية {coc.final_contract_value_with_vat:,.2f}" if coc.final_contract_value_with_vat > 0 else "")
+                + f" بينما يوجد أمر/أوامر تغيير معتمدة على هذا العقد ({listing_ar}) — صدر المحضر دون إدراج أمر التغيير. "
+                + f"القيمة المتوقعة لطلب التغيير {sum_with_vat:,.2f} شامل الضريبة ({sum_base:,.2f} بدون الضريبة)"
+                + (f" وقيمة العقد النهائية {expected_final:,.2f}." if expected_final else ".")
+            ),
+            evidence=evidence,
+        )
+
+    def _eq(a: float, b: float) -> bool:
+        return abs(a - b) <= _CO_TOL or abs(abs(a) - abs(b)) <= _CO_TOL  # a decrease may print signed or absolute
+
+    basis = "with_vat" if _eq(printed, sum_with_vat) else "base" if _eq(printed, sum_base) else None
+    evidence["basis"] = basis
+    if basis is None:
+        # Equal to ONE of the orders but not their sum: the log stopped at one
+        # change order — name the missing ones.
+        present = [co for co in orders if _eq(printed, co.signed_with_vat()) or _eq(printed, co.signed_base())]
+        if present and len(orders) > 1:
+            missing = [co for co in orders if co not in present]
+            return CheckOutcome(
+                ok=False,
+                severity_override=Severity.warn,
+                detail_en=(
+                    f"The COC's change order value {printed:,.2f} equals change order {_co_numbers(present)} alone; "
+                    f"change order(s) {_co_numbers(missing)} ({'; '.join(_co_describe(co)[0] for co in missing)}) are not included — "
+                    f"expected {sum_with_vat:,.2f} incl. VAT ({sum_base:,.2f} excl. VAT)"
+                    + (f" and final contract value {expected_final:,.2f}." if expected_final else ".")
+                ),
+                detail_ar=(
+                    f"قيمة طلب التغيير في المحضر {printed:,.2f} تساوي أمر التغيير {_co_numbers_ar(present)} وحده؛ "
+                    f"أمر/أوامر التغيير {_co_numbers_ar(missing)} ({'؛ '.join(_co_describe(co)[1] for co in missing)}) غير مدرجة — "
+                    f"المتوقع {sum_with_vat:,.2f} شامل الضريبة ({sum_base:,.2f} بدون الضريبة)"
+                    + (f" وقيمة العقد النهائية {expected_final:,.2f}." if expected_final else ".")
+                ),
+                evidence=evidence,
+            )
+        return CheckOutcome(
+            ok=False,
+            detail_en=(
+                f"The COC's change order value {printed:,.2f} does not match the filed change order(s) {nos}: "
+                f"{sum_with_vat:,.2f} incl. VAT / {sum_base:,.2f} excl. VAT ({listing_en})."
+            ),
+            detail_ar=(
+                f"قيمة طلب التغيير في المحضر {printed:,.2f} لا تطابق أمر/أوامر التغيير المرفقة {nos_ar}: "
+                f"{sum_with_vat:,.2f} شامل الضريبة / {sum_base:,.2f} بدون الضريبة ({listing_ar})."
+            ),
+            evidence=evidence,
+        )
+    basis_en = "incl. VAT" if basis == "with_vat" else "excl. VAT"
+    basis_ar = "شامل الضريبة" if basis == "with_vat" else "بدون الضريبة"
+    final = coc.final_contract_value_with_vat
+    if final > 0 and expected_final > 0 and abs(final - expected_final) > _CO_TOL:
+        return CheckOutcome(
+            ok=False,
+            detail_en=(
+                f"The COC's change order value {printed:,.2f} ({basis_en}) matches change order(s) {nos}, but its final contract value "
+                f"{final:,.2f} should be {expected_final:,.2f} (original {original_with_vat:,.2f} incl. VAT {sum_with_vat:+,.2f}) — "
+                f"difference {final - expected_final:+,.2f}."
+            ),
+            detail_ar=(
+                f"قيمة طلب التغيير في المحضر {printed:,.2f} ({basis_ar}) تطابق أمر/أوامر التغيير {nos_ar}، لكن قيمة العقد النهائية فيه "
+                f"{final:,.2f} والمفترض {expected_final:,.2f} (الأصلية {original_with_vat:,.2f} شامل الضريبة {sum_with_vat:+,.2f}) — "
+                f"الفارق {final - expected_final:+,.2f}."
+            ),
+            evidence=evidence,
+        )
+    return CheckOutcome(
+        ok=True,
+        detail_en=(
+            f"The COC includes the change order(s) {nos}: change value {printed:,.2f} ({basis_en}) matches ({listing_en})"
+            + (f"; final contract value {final:,.2f} = original {original_with_vat:,.2f} {sum_with_vat:+,.2f}." if final > 0 and expected_final > 0 else ".")
+        ),
+        detail_ar=(
+            f"يتضمن محضر الإنجاز أمر/أوامر التغيير {nos_ar}: قيمة طلب التغيير {printed:,.2f} ({basis_ar}) مطابقة ({listing_ar})"
+            + (f"؛ قيمة العقد النهائية {final:,.2f} = الأصلية {original_with_vat:,.2f} {sum_with_vat:+,.2f}." if final > 0 and expected_final > 0 else ".")
+        ),
+        evidence=evidence,
     )
 
 
@@ -662,13 +1205,22 @@ def coc_contract_end_matches(claim: Claim, params: dict) -> CheckOutcome:
     """تاريخ نهاية التعميد / العقد on the COC vs the contract end date the
     claim runs its delay inference on — the ERP's own view of the deadline
     must not differ from the contract's."""
-    coc, contract = claim.documents.coc, claim.documents.contract
+    coc = claim.documents.coc
     if coc is None:
         return _NO_COC
     coc_end = _parse_date(coc.contract_end_date)
-    end = _parse_date(claim.contract_end_date) or (_parse_date(contract.end_date) if contract else None)
+    original = _original_end(claim)
+    am = amended_contract(claim)
+    amended = _parse_date(am.end_date)
+    end = original or amended
     if coc_end is None or end is None:
         return CheckOutcome(ok=None, detail_en="Contract end date missing on the COC or on the contract.", detail_ar="تاريخ نهاية العقد غير متوفر في المحضر أو في العقد.")
+    extension = amended if amended is not None and original is not None and amended != original else None
+    ext_nos = _co_numbers([co for co in am.applied if _parse_date(co.new_end_date) == amended]) if extension else ""
+    ext_nos_ar = _co_numbers_ar([co for co in am.applied if _parse_date(co.new_end_date) == amended]) if extension else ""
+    evidence: dict = {"coc_end_date": coc_end.isoformat(), "contract_end": end.isoformat()}
+    if extension:
+        evidence["amended_end_date"] = extension.isoformat()
     # A contract that states a DURATION has its end date derived (anchor +
     # months); a day or two of slack there is not the COC citing another
     # deadline. The rulepack sets the allowance.
@@ -683,17 +1235,31 @@ def coc_contract_end_matches(claim: Claim, params: dict) -> CheckOutcome:
                 f"يطبع المحضر تواريخه بترتيب الشهر/اليوم (تنسيق D365 الأمريكي): نهاية العقد فيه "
                 f"{_swap_day_month(coc_end).isoformat()} — وهي موعد العقد نفسه. (القراءة يوم/شهر {coc_end.isoformat()} أثر تنسيق لا تاريخاً آخر.)"
             ),
-            evidence={"coc_end_date": _swap_day_month(coc_end).isoformat(), "contract_end": end.isoformat(), "date_order": "month-first"},
+            evidence={**evidence, "coc_end_date": _swap_day_month(coc_end).isoformat(), "date_order": "month-first"},
         )
     tolerance = int(params.get("tolerance_days", 0))
-    apart = abs((coc_end - end).days)
+    # With an extension the D365 print may carry the new deadline or the
+    # original one (its change-order fields are checked separately): either
+    # is the contract's deadline; a third date is not.
+    apart_original = abs((coc_end - end).days)
+    apart_amended = abs((coc_end - extension).days) if extension else apart_original
+    apart = min(apart_original, apart_amended)
     ok = apart <= tolerance
+    ext_en = f" Change order(s) {ext_nos} extend it to {extension.isoformat()}." if extension else ""
+    ext_ar = f" أمر/أوامر التغيير {ext_nos_ar} تمدّده حتى {extension.isoformat()}." if extension else ""
     return CheckOutcome(
         ok=ok,
-        detail_en=f"COC says the contract ends {coc_end.isoformat()}; the contract says {end.isoformat()}." + ("" if ok else f" {apart} day(s) apart — the COC's deadline is not the contract's."),
-        detail_ar=f"نهاية العقد في المحضر {coc_end.isoformat()}؛ في العقد {end.isoformat()}." + ("" if ok else f" فارق {_days_ar(apart)} — موعد المحضر ليس موعد العقد."),
-        evidence={"coc_end_date": coc_end.isoformat(), "contract_end": end.isoformat()},
+        detail_en=f"COC says the contract ends {coc_end.isoformat()}; the contract says {end.isoformat()}.{ext_en}" + ("" if ok else f" {apart} day(s) apart — the COC's deadline is not the contract's."),
+        detail_ar=f"نهاية العقد في المحضر {coc_end.isoformat()}؛ في العقد {end.isoformat()}.{ext_ar}" + ("" if ok else f" فارق {_days_ar(apart)} — موعد المحضر ليس موعد العقد."),
+        evidence=evidence,
     )
+
+
+def _original_end(claim: Claim) -> date | None:
+    """The contract's own end date: the claim header, else the contract
+    document — before any change-order extension."""
+    contract = claim.documents.contract
+    return _parse_date(claim.contract_end_date) or (_parse_date(contract.end_date) if contract else None)
 
 
 @check("coc_award_letter_matches")
@@ -789,12 +1355,16 @@ def _coc_prints_month_first(claim: Claim) -> bool:
     are swapped. Fielded 2026-09-02 (VRM-900005): COC "07/01/2026" meant
     1 July, was read as 7 January — 175 phantom days. One anchor decides for
     the whole document; a report never mixes conventions within itself."""
-    coc, contract = claim.documents.coc, claim.documents.contract
+    coc = claim.documents.coc
     if coc is None:
         return False
     coc_end = _parse_date(coc.contract_end_date)
-    end = _parse_date(claim.contract_end_date) or (_parse_date(contract.end_date) if contract else None)
-    return bool(coc_end and end and coc_end != end and _swap_day_month(coc_end) == end)
+    if coc_end is None:
+        return False
+    # The COC may print the contract's own deadline or the one a change
+    # order extended it to — the anchor holds against either.
+    ends = [d for d in (_original_end(claim), _parse_date(amended_contract(claim).end_date)) if d is not None]
+    return any(coc_end != end and _swap_day_month(coc_end) == end for end in ends)
 
 
 def _completion_vs_end(claim: Claim) -> tuple[date | None, date | None, str]:
@@ -804,11 +1374,12 @@ def _completion_vs_end(claim: Claim) -> tuple[date | None, date | None, str]:
     view — coc_contract_end_matches flags it when it differs from the
     contract's); the acceptance date is the COC date for works and the
     receipt date for goods. Either side may be None (unknown)."""
-    contract = claim.documents.contract
     coc, rec = claim.documents.coc, claim.documents.receipt
+    # A change order that extends the term moves the deadline every delay
+    # inference runs on (amended_contract); the original stays in evidence.
     end = (
-        _parse_date(claim.contract_end_date)
-        or (_parse_date(contract.end_date) if contract else None)
+        _parse_date(amended_contract(claim).end_date)
+        or _original_end(claim)
         or (_parse_date(coc.contract_end_date) if coc else None)
     )
     if claim.contract_kind is ContractKind.goods:
@@ -835,19 +1406,25 @@ def delay_from_dates(claim: Claim, params: dict) -> CheckOutcome:
         )
     delay = (done - end).days
     penalties_total = round(sum(p.amount for p in claim.documents.penalties), 2)
+    original_end = _original_end(claim)
+    extended = original_end is not None and original_end != end
     evidence = {
-        "contract_end": end.isoformat(),
+        "contract_end": (original_end or end).isoformat(),
         "completion_date": done.isoformat(),
         "delay_days": max(delay, 0),
         "penalties_total": penalties_total,
     }
+    if extended:
+        evidence["amended_end_date"] = end.isoformat()
     if coc is not None:
         evidence["coc_has_delay"] = coc.has_delay
+    ext_en = f" (contract end {original_end.isoformat()} extended to {end.isoformat()} by change order)" if extended else ""
+    ext_ar = f" (نهاية العقد {original_end.isoformat()} مُدِّدت حتى {end.isoformat()} بأمر تغيير)" if extended else ""
     if delay <= 0:
         return CheckOutcome(
             ok=True,
-            detail_en=f"{done_label.capitalize()} {done.isoformat()} is within the contract period (ends {end.isoformat()}, {-delay} day(s) to spare).",
-            detail_ar=f"تاريخ الاستلام {done.isoformat()} ضمن مدة العقد (تنتهي في {end.isoformat()}، قبل الموعد بـ {_days_ar(delay)}).",
+            detail_en=f"{done_label.capitalize()} {done.isoformat()} is within the contract period (ends {end.isoformat()}, {-delay} day(s) to spare).{ext_en}",
+            detail_ar=f"تاريخ الاستلام {done.isoformat()} ضمن مدة العقد (تنتهي في {end.isoformat()}، قبل الموعد بـ {_days_ar(delay)}).{ext_ar}",
             evidence=evidence,
         )
     if claim.contract_kind is ContractKind.works and coc is not None and coc.has_delay is False:
@@ -894,7 +1471,10 @@ def penalties_vs_contract_terms(claim: Claim, params: dict) -> CheckOutcome:
             detail_ar="لم تُقرأ بنود غرامات من العقد — لا يوجد مرجع تعاقدي لمطابقة سجل الغرامات.",
         )
     cap_percent = max((t.cap_percent for t in terms), default=0.0)
-    basis_amount = claim.contract_value or (contract.value_base if contract else 0.0)
+    # The cap / rate basis is the contract value — as amended by the change
+    # orders filed with the claim.
+    ceiling, am = _ceiling(claim)
+    basis_amount = ceiling or (contract.value_base if contract else 0.0)
 
     def _contract_basis(t: PenaltyTerm) -> bool:
         return not t.basis or "عقد" in t.basis or "contract" in t.basis.lower()
@@ -930,7 +1510,10 @@ def penalties_vs_contract_terms(claim: Claim, params: dict) -> CheckOutcome:
             "clause_ref": term.ref or None,
         },
         "penalties_total": penalties_total,
+        **_co_evidence(am),
     }
+    if am.end_date and _original_end(claim) is not None and _parse_date(am.end_date) != _original_end(claim):
+        evidence["amended_end_date"] = am.end_date
 
     cap_amount = round(cap_percent / 100.0 * basis_amount, 2) if cap_percent and basis_amount else 0.0
     if cap_amount and penalties_total > cap_amount + 0.01:
