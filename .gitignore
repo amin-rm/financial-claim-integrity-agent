@@ -20,8 +20,12 @@ supporting_docs/example_documents/
 supporting_docs/screenshots_from_client/
 supporting_docs/contracts/
 supporting_docs/test_scenarios/hhc-fitout/Contract-HHC00050-Fitout.pdf
+supporting_docs/test_scenarios/real docs from client/
 backend/.test_uploads/
 backend/.experiments/
+
+# Build output logs
+ui/build.log
 
 # Office lock files (a document open in Word)
 ~$*
