@@ -213,7 +213,8 @@ delivered 80 vs billed 120 → three-way over-billing, claimed 200,000 vs
 | Field | Why it exists |
 | --- | --- |
 | Contract/BoQ upload | The bank's copy — every invoice line is matched against it (item code + unit price). |
-| Contract value (base), again | Editable here because this is where the number becomes checkable. Uploading the BoQ **suggests** the summed line total — suggests, never silently sets: a vendor document must not become the ceiling constraining that vendor's own billing without a human confirming it. |
+| Contract value (base), again | Editable here because this is where the number becomes checkable. Uploading the BoQ **suggests** the summed line total — suggests, never silently sets: a vendor document must not become the ceiling constraining that vendor's own billing without a human confirming it. Keeps meaning the ORIGINAL value (D365's قيمة العقد الأساسية); the line under it shows the value after change orders. |
+| Change order (أمر تغيير) upload + card | SDB's ask, verbatim: "if a project has an أمر تغيير with a value, add a خانة to check whether the COC has included the value of the change or not." No D365 access to their change-requests log (سجل طلبات التغيير), so the approved order enters as a document — one per file or several in one letter. The agent reads each order (number, date, direction, value excl. / incl. VAT, new contract value, new end date) into a read-only card, checks it references THIS contract / PO (a foreign one is excluded), amends the contract value every ceiling check runs on and the end date every delay check runs on, and warns beyond the procurement law's +10% / −20% limits. |
 | Disbursed before this claim (excl. VAT) | Prior payments on this contract — cumulative ceiling check. Comes from D365 payment history in production. |
 | Prior payments count | Feeds the payment-sequence rule (payment no. must be prior + 1). |
 
@@ -223,6 +224,7 @@ delivered 80 vs billed 120 → three-way over-billing, claimed 200,000 vs
 | --- | --- |
 | Contract kind (set at step 2) | **One acceptance document per contract kind** — goods receipt for goods, Certificate of Completion for works. The feedback from the first showing: "a goods receipt is for goods, a COC is for projects" — exactly right, and now the flow branches on it. |
 | Acceptance upload (COC or goods receipt) | The middle document of the three-way match. See §6 below. |
+| "COC includes the change order value" finding | The client's خانة. The printed COC carries قيمة طلب التغيير and قيمة العقد النهائية; with change orders filed at step 2, the first must equal their sum (incl. VAT accepted first, then excl. — a client question) and the second the original value plus the change. 0.00 on a signed change order = "the COC was issued without the change order" (fail, names the order); one order but not the sum = warn naming the missing ones; final value off = fail with both figures; a change value on the COC with no order filed = warn "upload it". |
 | ERP receipt (when present) | The D365 posting of الاستلام (procedure step 5) is a **cross-check** on the acceptance document, never a second acceptance; when the ERP has one it is authoritative for quantities. |
 
 ### Wizard step 4 — Final check (penalties & delay)
@@ -325,6 +327,7 @@ delivered 80 vs billed 120 → three-way over-billing, claimed 200,000 vs
 | All deterministic checks + rulepack citations | Roles/approval routing (blocked on the client's COC contradiction) |
 | GPT bilingual recommendation with deterministic verdict floor | D365 product receipt for *wizard* submissions (the wizard reads an uploaded delivery note as the receiving record instead; the ERP receipt is authoritative when present) |
 | SQLite persistence, resumable reviews, PDF evidence viewer | Vendor-portal notification loop, KPI tracking (roadmap) |
+| Change orders read from the uploaded أمر تغيير and checked against the COC's printed change fields | The D365 change-requests log itself (سجل طلبات التغيير) — the order enters as a document until the connector lands; the VAT basis of the COC's change value is a client question |
 
 **Don't claim:** live D365 integration, Fatoora online checks, or POC-P01
 compliance (we haven't seen POC-P01). Each is one honest sentence: "lands

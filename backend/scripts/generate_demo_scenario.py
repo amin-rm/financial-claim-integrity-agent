@@ -311,7 +311,12 @@ def delivery_html(delivered: dict[str, int]) -> str:
 </body>"""
 
 
-def coc_html(base: float, vat: float, total: float) -> str:
+def coc_html(base: float, vat: float, total: float, *, change_value: float = 0.0, final_value: float = CONTRACT_TOTAL) -> str:
+    """The COC as the D365 VRM report prints it. `change_value` / `final_value`
+    are its قيمة طلب التغيير / قيمة العقد النهائية fields; the defaults
+    reproduce the original fixtures (no change order logged). The
+    change-order scenario (generate_change_order_scenario.py) prints the
+    variants."""
     return f"""
 <body dir="rtl">
 <h1>محضر الإنجاز — Certificate of Completion</h1>
@@ -322,8 +327,8 @@ def coc_html(base: float, vat: float, total: float) -> str:
     <td><b>عدد دفعات التعميد / العقد:</b> ثلاث دفعات</td></tr>
 <tr><td><b>نوع المستخلص:</b> دوري</td>
     <td><b>رقم محضر الإنجاز:</b> <span dir="ltr">COC-000000355</span></td></tr>
-<tr><td><b>قيمة طلب التغيير:</b> 0.00</td>
-    <td><b>قيمة العقد النهائية (شامل الضريبة):</b> {CONTRACT_TOTAL:,.2f}</td></tr>
+<tr><td><b>قيمة طلب التغيير:</b> {change_value:,.2f}</td>
+    <td><b>قيمة العقد النهائية (شامل الضريبة):</b> {final_value:,.2f}</td></tr>
 </table>
 
 <table>

@@ -72,7 +72,12 @@ Two ways to show the same pipeline (client demo):
    and reads the findings with evidence — no ERP integration implied.
    Submitted claims get `VRM-9xxxxx` ids, files land in `backend/uploads/`
    (git-ignored, in-memory registry — restarts clean), and flow through the
-   identical pipeline via `POST /api/submissions`.
+   identical pipeline via `POST /api/submissions`. Step 2 also takes the
+   contract's approved change orders (أوامر التغيير) as documents: the agent
+   reads each one, amends the contract value and end date the gates check
+   against, and at step 3 verifies the COC has included the change value
+   (its printed قيمة طلب التغيير / قيمة العقد النهائية) — the client's
+   reported gap. Fixtures: `supporting_docs/test_scenarios/demo-vendor/change-orders/`.
 2. **"Integrates with your Dynamics" route** (not built yet): a mock D365
    portal where a vendor submits and the claim appears in the ERP claims
    table — the current `/` claims list is already the second half of this.
