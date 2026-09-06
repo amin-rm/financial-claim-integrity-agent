@@ -24,6 +24,7 @@ import {
 } from "lucide-react"
 
 import { AttachmentCards, REQUIRED_ATTACHMENTS } from "@/components/AttachmentCards"
+import { ChangeOrderCard } from "@/components/ChangeOrderCard"
 import { FindingCard } from "@/components/FindingCard"
 import { LineItemsTable } from "@/components/LineItemsTable"
 import { PenaltyTermsCard } from "@/components/PenaltyTermsCard"
@@ -33,7 +34,7 @@ import { Button } from "@/components/ui/button"
 import { api, exportUrl } from "@/lib/api"
 import { useLang } from "@/lib/i18n"
 import { cn, formatMoney } from "@/lib/utils"
-import type { Claim, DetectedAttachment, GateRun, RunResult, Stage } from "@/types/domain"
+import type { ChangeOrderDoc, Claim, DetectedAttachment, GateRun, RunResult, Stage } from "@/types/domain"
 
 /**
  * Guided claim review — one step per review gate, mirroring the procedure
@@ -171,6 +172,7 @@ const RUN_PHASES: Record<GateStepNo, { en: string; ar: string }[]> = {
   ],
   2: [
     { en: "Reading the contract / BoQ", ar: "قراءة العقد / جدول الكميات" },
+    { en: "Reading the change orders and amending the contract value", ar: "قراءة أوامر التغيير وتعديل قيمة العقد" },
     { en: "Structuring BoQ lines", ar: "هيكلة بنود جدول الكميات" },
     { en: "Matching invoice lines to the BoQ", ar: "مطابقة بنود الفاتورة مع الجدول" },
     { en: "Contract value & payment sequence rules", ar: "قواعد قيمة العقد وتسلسل الدفعات" },
@@ -302,6 +304,56 @@ export function ReviewWizard({ existing, initialRun }: { existing?: Claim; initi
   }
 
   const removeBoqFile = (name: string) => setBoqFiles((prev) => prev.filter((f) => f.name !== name))
+
+  // -- step 2: change orders (أوامر التغيير) ---------------------------------
+  // A set of files of its own — never mixed into the contract/BoQ slot. Each
+  // pick reads the whole set so the card shows every order (and the amended
+  // contract value) before the gate runs; the field keeps the ORIGINAL value.
+  const [coFiles, setCoFiles] = React.useState<File[]>([])
+  const [coOrders, setCoOrders] = React.useState<ChangeOrderDoc[]>(
+    () => initialRun?.extracted?.change_orders ?? existing?.documents.change_orders ?? []
+  )
+  const [coExtracting, setCoExtracting] = React.useState(false)
+  // "" = the picked files read as change orders; otherwise what the read says
+  // the document resembles ("invoice" | "contract" | "coc" | "receipt" | "unknown").
+  const [notChangeOrder, setNotChangeOrder] = React.useState("")
+
+  const onPickChangeOrders = async (list: FileList | null) => {
+    const fresh = [...(list ?? [])].filter((f) => !coFiles.some((e) => e.name === f.name))
+    if (!fresh.length) return
+    const all = [...coFiles, ...fresh]
+    setCoFiles(all)
+    setNotChangeOrder("")
+    setCoExtracting(true)
+    try {
+      const read = await api.extractChangeOrders(all)
+      if (read) {
+        setCoOrders(read.change_orders)
+        if (!read.change_orders.length) setNotChangeOrder(read.looks_like || "unknown")
+      }
+    } catch {
+      // Card only — a failed read leaves the files to the gate run.
+    } finally {
+      setCoExtracting(false)
+    }
+  }
+
+  const removeCoFile = (name: string) => {
+    const rest = coFiles.filter((f) => f.name !== name)
+    setCoFiles(rest)
+    setCoOrders((prev) => prev.filter((co) => co.source_file && co.source_file !== name && rest.some((f) => f.name === co.source_file)))
+    if (!rest.length) setNotChangeOrder("")
+  }
+
+  /** The contract value after the change orders shown on the card — computed
+   *  for the reviewer's eye only; the input keeps the original value and the
+   *  engine does the amendment itself (with its own double-count guard). */
+  const coValued = coOrders.filter((co) => co.amount_base > 0 || co.amount_with_vat > 0)
+  const coTotalBase = coValued.reduce(
+    (sum, co) => sum + (co.direction === "decrease" ? -1 : 1) * (co.amount_base > 0 ? co.amount_base : co.amount_with_vat / 1.15),
+    0
+  )
+  const originalValue = parseFloat(fields.contract_value) || 0
 
   // -- step 3: COC + penalties on record -------------------------------------
   const [cocFile, setCocFile] = React.useState<File | null>(null)
@@ -458,6 +510,9 @@ export function ReviewWizard({ existing, initialRun }: { existing?: Claim; initi
           fd.append("contract_kind", fields.contract_kind)
           fd.append("contract_end_date", fields.contract_end_date)
           for (const f of boqFiles) fd.append("contract_boq", f)
+          // Change orders travel in their own slot (a set that replaces the
+          // previous set); picking none keeps what is already staged.
+          for (const f of coFiles) fd.append("change_order", f)
         }
         if (stepNo === 3) {
           // One acceptance document per contract kind.
@@ -499,6 +554,9 @@ export function ReviewWizard({ existing, initialRun }: { existing?: Claim; initi
       const result = await api.run(current!.id, CUM_GATES[stepNo])
       await minWait
       setRun(result)
+      // The run's read is the authority on the change orders from here on
+      // (every file, de-duplicated by number, with the staged file names).
+      if (result.extracted?.change_orders?.length) setCoOrders(result.extracted.change_orders)
       setPhase("results")
       setMaxStep((m) => Math.max(m, stepNo) as StepNo)
       api.setProgress(current!.id, stepNo).catch(() => {})
@@ -603,7 +661,7 @@ export function ReviewWizard({ existing, initialRun }: { existing?: Claim; initi
   // The step-2 contract/BoQ upload is one document covering two requirements.
   const hasContractBoq = !!(stagedName("contract_boq") || boqFiles.length)
   const hasExportDocs = !!claim?.source_files.some((f) =>
-    ["invoice", "contract_boq", "coc", "delivery_note"].includes(f.doc_type)
+    ["invoice", "contract_boq", "change_order", "coc", "delivery_note"].includes(f.doc_type)
   )
   const coveredKeys = new Set(attachDetections.filter((d) => d.doc_key !== "other").map((d) => d.doc_key))
   if (hasContractBoq) {
@@ -760,6 +818,43 @@ export function ReviewWizard({ existing, initialRun }: { existing?: Claim; initi
               {t(
                 "Replace it with the vendor's tax invoice (فاتورة ضريبية) before analyzing.",
                 "استبدله بالفاتورة الضريبية الصادرة من المورد قبل التحليل."
+              )}
+            </p>
+          </div>
+        </div>
+      )}
+
+      {/* Same verdict for the step-2 change-order slot: a COC or contract
+          dropped there is named as such and nothing is applied. */}
+      {notChangeOrder && step === 2 && phase === "form" && (
+        <div
+          role="alert"
+          className="border-warn/40 bg-warn/10 mt-4 flex items-start gap-2.5 rounded-xl border p-3"
+        >
+          <TriangleAlert className="text-warn mt-0.5 size-4 shrink-0" />
+          <div className="text-sm">
+            <p className="font-medium">
+              {t(
+                "The uploaded document doesn't appear to be a change order.",
+                "المستند المرفوع لا يبدو أمر تغيير."
+              )}
+            </p>
+            <p className="text-muted-foreground mt-0.5 text-xs">
+              {notChangeOrder === "coc"
+                ? t("It reads like a certificate of completion — that belongs at step 3.", "يبدو أنه محضر إنجاز — ومكانه الخطوة ٣.")
+                : notChangeOrder === "contract"
+                  ? t("It reads like a contract / bill of quantities — that belongs in the slot above.", "يبدو أنه عقد / جدول كميات — ومكانه الخانة أعلاه.")
+                  : notChangeOrder === "invoice"
+                    ? t("It reads like a tax invoice — that belongs at step 1.", "يبدو أنه فاتورة ضريبية — ومكانها الخطوة ١.")
+                    : notChangeOrder === "receipt"
+                      ? t("It reads like a delivery note / receiving record — that belongs at step 3.", "يبدو أنه إشعار تسليم / محضر استلام — ومكانه الخطوة ٣.")
+                      : t(
+                          "No change-order fields (number, change value, new contract value) were found in it.",
+                          "لم يُعثر فيه على حقول أمر التغيير (الرقم، قيمة التغيير، قيمة العقد الجديدة)."
+                        )}{" "}
+              {t(
+                "Nothing is applied to the contract until an approved change order (أمر تغيير) is uploaded here.",
+                "لا يُطبَّق شيء على العقد حتى يُرفع هنا أمر تغيير معتمد."
               )}
             </p>
           </div>
@@ -1026,6 +1121,20 @@ export function ReviewWizard({ existing, initialRun }: { existing?: Claim; initi
                   value={fields.contract_value}
                   onChange={set("contract_value")}
                 />
+                {coValued.length > 0 && originalValue > 0 && (
+                  <span className="text-muted-foreground mt-1 block text-xs tabular-nums" title={t("Computed from the change orders read below; the field keeps the original value.", "محسوبة من أوامر التغيير المقروءة أدناه؛ ويحتفظ الحقل بالقيمة الأصلية.")}>
+                    {t(
+                      `Contract value after change orders: ${formatMoney(originalValue + coTotalBase)} (original ${formatMoney(originalValue)}, change orders ${coTotalBase >= 0 ? "+" : "−"}${formatMoney(Math.abs(coTotalBase))})`,
+                      `قيمة العقد بعد أوامر التغيير: ${formatMoney(originalValue + coTotalBase)} (الأصلية ${formatMoney(originalValue)}، أوامر التغيير ${coTotalBase >= 0 ? "+" : "−"}${formatMoney(Math.abs(coTotalBase))})`
+                    )}
+                    <span className="block">
+                      {t(
+                        "The gates check against the amended value — keep the original value in this field.",
+                        "تتحقق البوابات من القيمة المعدّلة — أبقِ القيمة الأصلية في هذا الحقل."
+                      )}
+                    </span>
+                  </span>
+                )}
               </Field>
               <Field label={t("Disbursed before this claim (excl. VAT)", "سابق الصرف على العقد (بدون الضريبة)")}>
                 <input
@@ -1101,8 +1210,96 @@ export function ReviewWizard({ existing, initialRun }: { existing?: Claim; initi
               </p>
             )}
           </Section>
+
+          {/* Change orders: their own slot below the contract, never mixed into
+              it. An ERP-sourced claim shows the section only when it has some. */}
+          {(!ro || coOrders.length > 0) && (
+            <Section
+              title={t("Change order (أمر تغيير)", "أمر التغيير")}
+              desc={t(
+                "Approved change orders on this contract, one per file or several in one letter; optional. The agent reads each order's value and new end date, amends the contract value the gates check against, and verifies that the Certificate of Completion has included the change (قيمة طلب التغيير / قيمة العقد النهائية).",
+                "أوامر التغيير المعتمدة على هذا العقد، ملف لكل أمر أو عدة أوامر في خطاب واحد؛ اختياري. يقرأ الوكيل قيمة كل أمر وتاريخ نهايته الجديد، ويعدّل قيمة العقد التي تتحقق منها البوابات، ويتأكد من أن محضر الإنجاز تضمّن التغيير (قيمة طلب التغيير / قيمة العقد النهائية)."
+              )}
+            >
+              {!ro && (
+                <div>
+                  <label
+                    className={cn(
+                      "flex items-center gap-3 rounded-lg border border-dashed border-border p-3",
+                      coExtracting ? "opacity-70" : "hover:bg-muted/50 cursor-pointer"
+                    )}
+                  >
+                    {coExtracting ? (
+                      <Loader2 className="text-primary size-4 shrink-0 animate-spin" />
+                    ) : (
+                      <Upload className="text-muted-foreground size-4 shrink-0" />
+                    )}
+                    <span className="min-w-0 flex-1">
+                      <span className="block text-sm font-medium">{t("Change orders", "أوامر التغيير")}</span>
+                      <span className="text-muted-foreground block text-xs">
+                        {coExtracting
+                          ? t("Reading the change orders…", "جارٍ قراءة أوامر التغيير…")
+                          : t(
+                              "Approved change orders on this contract, one per file or several in one letter; optional",
+                              "أوامر التغيير المعتمدة على هذا العقد، ملف لكل أمر أو عدة أوامر في خطاب واحد؛ اختياري"
+                            )}
+                      </span>
+                    </span>
+                    <input
+                      type="file"
+                      multiple
+                      className="hidden"
+                      accept=".pdf,.docx,.png,.jpg,.jpeg"
+                      onChange={(e) => {
+                        onPickChangeOrders(e.target.files)
+                        e.target.value = ""
+                      }}
+                    />
+                  </label>
+                  {coFiles.length > 0 ? (
+                    <ul className="mt-2 flex flex-wrap gap-2">
+                      {coFiles.map((f) => (
+                        <li key={f.name} className="bg-muted/60 flex items-center gap-1.5 rounded-md px-2 py-1 text-xs">
+                          <span className="max-w-[16rem] truncate">{f.name}</span>
+                          {!coExtracting && (
+                            <button
+                              type="button"
+                              onClick={() => removeCoFile(f.name)}
+                              className="hover:text-destructive rounded"
+                              aria-label={t("Remove", "إزالة")}
+                            >
+                              <X className="size-3" />
+                            </button>
+                          )}
+                        </li>
+                      ))}
+                    </ul>
+                  ) : (
+                    stagedNames("change_order").length > 0 && (
+                      <ul className="mt-2 flex flex-wrap gap-2">
+                        {stagedNames("change_order").map((n) => (
+                          <li key={n} className="bg-muted/60 rounded-md px-2 py-1 text-xs">
+                            <span className="max-w-[16rem] truncate">{n}</span>
+                          </li>
+                        ))}
+                        <li className="text-muted-foreground self-center text-xs">
+                          {t("on file — choosing new files replaces them", "مرفوعة — اختيار ملفات جديدة يستبدلها")}
+                        </li>
+                      </ul>
+                    )
+                  )}
+                </div>
+              )}
+              {coOrders.length > 0 && (
+                <div className={cn(!ro && "mt-3")}>
+                  <ChangeOrderCard claim={claim} orders={coOrders} />
+                </div>
+              )}
+            </Section>
+          )}
+
           <div className="flex justify-end">
-            <Button size="lg" onClick={() => analyze(2)}>
+            <Button size="lg" onClick={() => analyze(2)} disabled={coExtracting || boqExtracting}>
               <Sparkles />
               {t("Match against contract", "المطابقة مع العقد")}
             </Button>
@@ -1115,6 +1312,9 @@ export function ReviewWizard({ existing, initialRun }: { existing?: Claim; initi
           <GateResults stepNo={2} />
           {run?.extracted && run.extracted.boq.length > 0 && (
             <LineItemsTable boq={run.extracted.boq} invoice={run.extracted.invoice} claim={claim} />
+          )}
+          {run?.extracted && run.extracted.change_orders?.length > 0 && (
+            <ChangeOrderCard claim={claim} orders={run.extracted.change_orders} />
           )}
           <ResultActions />
         </div>

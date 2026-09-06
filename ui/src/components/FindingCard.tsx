@@ -26,6 +26,9 @@ const REF_AR: [RegExp, string][] = [
   [/\bclient-reported contradiction case\b/g, "حالة التناقض المبلغ عنها من البنك"],
   [/\bduration \/ delivery date; GTPL delay penalties\b/g, "المدة / تاريخ التسليم؛ غرامات التأخير في نظام المنافسات"],
   [/\bpenalty clauses \(delay rate \/ ceiling\)\b/g, "بنود الغرامات (نسبة التأخير / الحد الأقصى)"],
+  [/change order \(أمر التغيير\) — contract \/ PO reference/g, "أمر التغيير — مرجع العقد / أمر الشراء"],
+  [/change orders within \+10% \/ −20% of the contract value/g, "أوامر التغيير ضمن +10٪ / −20٪ من قيمة العقد"],
+  [/\bCOC fields — /g, "حقول محضر الإنجاز — "],
 ]
 
 /** Normative source names as the reviewer knows them; codes stay as codes. */
@@ -36,6 +39,7 @@ const DOC_AR: Record<string, string> = {
   "VAT Implementing Regulations": "اللائحة التنفيذية لنظام ضريبة القيمة المضافة",
   "ZATCA e-invoicing": "لائحة الفوترة الإلكترونية — هيئة الزكاة والضريبة والجمارك",
   "internal audit": "المراجعة الداخلية",
+  "Government Tenders and Procurement Law": "نظام المنافسات والمشتريات الحكومية",
 }
 
 function localizeDoc(doc: string): string {
@@ -83,6 +87,13 @@ function targetDocType(gate: string, path: string[]): string | null {
   // nothing to open. Checked FIRST so computed figures never get a button.
   if (/(^|\.)(claim|expected|actual|missing|problems|issues|notes|cumulative|remaining|difference|payment_no|penalties|receipt|received|certified|cap_amount|delay_days)/.test(p))
     return null
+  // The amended contract figures and the change-order sums are computed
+  // from the orders (their own rows carry the locate buttons).
+  if (/(^|\.)(amended_contract_value|change_orders_total|increases_total|decreases_total|increase_limit|decrease_limit|already_included|basis)/.test(p))
+    return null
+  // The COC's printed change-order fields; the change orders themselves.
+  if (/(^|\.)(coc_change|coc_final)/.test(p)) return "coc"
+  if (/(^|\.)(change_order|co_|amended_end)/.test(p)) return "change_order"
   // The contract's penalty clauses — read from the contract document.
   if (p.includes("contract_penalty")) return "contract_boq"
   if (p.includes("contract_value") || p.includes("contract_end") || p.includes("boq")) return "contract_boq"
@@ -168,7 +179,41 @@ const EVIDENCE_LABELS: Record<string, { en: string; ar: string }> = {
   vendor_name_ar: { en: "Vendor name", ar: "اسم المنشأة" },
   expiry_date: { en: "Valid until", ar: "صالحة حتى" },
   as_of: { en: "Checked as of", ar: "بتاريخ" },
+  // change orders (أوامر التغيير) and the amended contract
+  change_orders: { en: "Change orders", ar: "أوامر التغيير" },
+  co_no: { en: "Change order no.", ar: "رقم أمر التغيير" },
+  co_date: { en: "Change order date", ar: "تاريخ أمر التغيير" },
+  direction: { en: "Direction", ar: "الاتجاه" },
+  amount_base: { en: "Change value (excl. VAT)", ar: "قيمة التغيير (بدون الضريبة)" },
+  amount_with_vat: { en: "Change value (incl. VAT)", ar: "قيمة التغيير (شامل الضريبة)" },
+  new_contract_value_with_vat: { en: "Contract value after the change (incl. VAT)", ar: "قيمة العقد بعد التغيير (شامل الضريبة)" },
+  new_end_date: { en: "New contract end date", ar: "تاريخ نهاية العقد الجديد" },
+  applied: { en: "Applied to this contract", ar: "مطبّق على هذا العقد" },
+  change_orders_total: { en: "Change orders total (excl. VAT)", ar: "إجمالي أوامر التغيير (بدون الضريبة)" },
+  change_orders_total_with_vat: { en: "Change orders total (incl. VAT)", ar: "إجمالي أوامر التغيير (شامل الضريبة)" },
+  amended_contract_value: { en: "Contract value after change orders (base)", ar: "قيمة العقد بعد أوامر التغيير (قبل الضريبة)" },
+  amended_contract_value_with_vat: { en: "Contract value after change orders (incl. VAT)", ar: "قيمة العقد بعد أوامر التغيير (شامل الضريبة)" },
+  amended_end_date: { en: "Contract end after change orders", ar: "نهاية العقد بعد أوامر التغيير" },
+  increases_total: { en: "Increases total", ar: "إجمالي الزيادات" },
+  decreases_total: { en: "Decreases total", ar: "إجمالي التخفيضات" },
+  increase_limit: { en: "Increase limit (10%)", ar: "حد الزيادة (10٪)" },
+  decrease_limit: { en: "Decrease limit (20%)", ar: "حد التخفيض (20٪)" },
+  already_included: { en: "Header value already includes the change orders", ar: "قيمة العقد المدخلة تتضمن أوامر التغيير مسبقاً" },
+  coc_change_order_value: { en: "COC: change order value (قيمة طلب التغيير)", ar: "المحضر: قيمة طلب التغيير" },
+  coc_final_contract_value: { en: "COC: final contract value (قيمة العقد النهائية)", ar: "المحضر: قيمة العقد النهائية" },
+  expected_final_contract_value_with_vat: { en: "Expected final contract value (incl. VAT)", ar: "قيمة العقد النهائية المتوقعة (شامل الضريبة)" },
+  change_value_basis: { en: "COC change value matched on", ar: "أساس مطابقة قيمة طلب التغيير" },
 }
+
+/** Enum-ish evidence values rendered in words — never page text. */
+const VALUE_LABELS: Record<string, { en: string; ar: string }> = {
+  with_vat: { en: "incl. VAT", ar: "شامل الضريبة" },
+  base: { en: "excl. VAT", ar: "بدون الضريبة" },
+  increase: { en: "increase", ar: "زيادة" },
+  decrease: { en: "decrease", ar: "تخفيض" },
+  "month-first": { en: "month/day order", ar: "ترتيب الشهر/اليوم" },
+}
+const ENUM_KEYS = new Set(["per", "kind", "basis", "direction", "applied", "already_included", "date_order"])
 
 const HIDDEN_LEAVES = /(^|\.)(bidi_normalized|has_zatca_stamp|status)$/
 
@@ -208,6 +253,18 @@ function locationFor(
       return loc(undefined, extracted.coc)
     case "delivery_note":
       return loc(extracted.receipt?.lines, extracted.receipt)
+    case "change_order": {
+      // A row names its order (co_no); a top-level amended end date is the
+      // order that extends the term; otherwise the first order.
+      const orders = extracted.change_orders ?? []
+      const no = leaf.siblings["co_no"]
+      const key = leaf.path[leaf.path.length - 1] ?? ""
+      const order =
+        (typeof no === "string" && orders.find((o) => o.co_no === no)) ||
+        (key === "amended_end_date" && orders.find((o) => o.new_end_date === leaf.value)) ||
+        orders[0]
+      return { page: order?.page || 0, source_file: order?.source_file || undefined }
+    }
     default:
       return { page: 0 }
   }
@@ -236,21 +293,37 @@ export function FindingCard({
   /** "Zakat certificate — zakat.pdf (p. 1)"; an unidentified document is
    *  named by its file alone — the reviewer's way to find it. */
   const docEntryLabel = (entry: Record<string, unknown>): string => {
-    const file = String(entry["file"])
+    const file = String(entry["file"] ?? "")
     const page = Number(entry["page"]) || 0
     const where = page ? `${file} (${t("p.", "ص")} ${page})` : file
     const key = docEntryKey(entry)
+    if (key === "change_order") {
+      // A change-order row is named by its number; the file when unnumbered.
+      const no = typeof entry["co_no"] === "string" && entry["co_no"] ? String(entry["co_no"]) : ""
+      const name = t(`Change order ${no || "(unnumbered)"}`, `أمر التغيير ${no || "(بدون رقم)"}`)
+      return where ? `${name} — ${where}` : name
+    }
     if (key === "other") return where
     const label = attachmentLabel(key)
     return `${pick(label.en, label.ar)} — ${where}`
   }
 
+  /** Index into the claim's files for a doc-entry row: a change order lives
+   *  in the change-order slot, a vendor-file document under its doc key. */
+  const docEntryIndex = (entry: Record<string, unknown>): number =>
+    docEntryKey(entry) === "change_order"
+      ? docIndexFor(claim, String(entry["file"] ?? "") || undefined, ["change_order"])
+      : attachmentFileIndex(claim!, String(entry["file"]), docEntryKey(entry))
+
   /** "lines.0.billed" -> "Lines › #1 › Billed qty" (bilingual); a vendor-file
    *  row names its document in place of the index. */
   const humanPath = (path: string[], siblings?: Record<string, unknown>): string =>
     path
-      .map((seg) => {
+      .map((seg, i) => {
         if (/^\d+$/.test(seg)) return siblings && isDocEntry(siblings) ? docEntryLabel(siblings) : `#${Number(seg) + 1}`
+        // "basis" is the penalty clause's "applied to" under contract_penalty,
+        // and the VAT basis the COC's change value matched on elsewhere.
+        if (seg === "basis" && i === 0) return pick(EVIDENCE_LABELS.change_value_basis.en, EVIDENCE_LABELS.change_value_basis.ar)
         const label = EVIDENCE_LABELS[seg]
         return label ? pick(label.en, label.ar) : seg.replace(/_/g, " ")
       })
@@ -260,7 +333,7 @@ export function FindingCard({
     if (!claim) return
     if (isDocEntry(leaf.siblings)) {
       const entry = leaf.siblings
-      const index = attachmentFileIndex(claim, String(entry["file"]), docEntryKey(entry))
+      const index = docEntryIndex(entry)
       if (index === -1) return
       openDocument({
         claimId: claim.id,
@@ -286,7 +359,7 @@ export function FindingCard({
     const file = claim.source_files[index]
     // The row's item/identifier sibling is marked too, so a unit price lands
     // next to its BoQ line rather than a bare number somewhere on the page.
-    const also = ["item", "item_code", "invoice_no"]
+    const also = ["item", "item_code", "invoice_no", "co_no"]
       .map((k) => leaf.siblings[k])
       .filter((v): v is string | number => typeof v === "string" || typeof v === "number")
       .map(String)
@@ -311,10 +384,11 @@ export function FindingCard({
   const canLocate = (leaf: Leaf): boolean => {
     if (!claim || leaf.value === null || typeof leaf.value === "boolean") return false
     if (String(leaf.value).trim() === "") return false
-    if (isDocEntry(leaf.siblings))
-      return attachmentFileIndex(claim, String(leaf.siblings["file"]), docEntryKey(leaf.siblings)) !== -1
-    // Enum-ish clause fields ("per": day/week, "kind") are never page text.
-    if (["per", "kind"].includes(leaf.path[leaf.path.length - 1] ?? "")) return false
+    // Enum-ish fields ("per": day/week, "kind", "direction", "applied") are
+    // never page text — except a penalty clause's verbatim "basis".
+    const key = leaf.path[leaf.path.length - 1] ?? ""
+    if (ENUM_KEYS.has(key) && !(key === "basis" && leaf.path.includes("contract_penalty"))) return false
+    if (isDocEntry(leaf.siblings)) return docEntryIndex(leaf.siblings) !== -1
     const docType = targetDocType(finding.gate, leaf.path)
     return docType !== null && claim.source_files.some((f) => f.doc_type === docType)
   }
@@ -323,7 +397,8 @@ export function FindingCard({
     if (v === null) return "—"
     if (typeof v === "boolean") return v ? t("yes", "نعم") : t("no", "لا")
     if (typeof v === "number") return Number.isInteger(v) ? v.toLocaleString("en-US") : v.toLocaleString("en-US", { minimumFractionDigits: 2 })
-    return String(v)
+    const word = VALUE_LABELS[String(v)]
+    return word ? pick(word.en, word.ar) : String(v)
   }
 
   return (

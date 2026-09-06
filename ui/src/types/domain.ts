@@ -15,7 +15,7 @@ export interface Stage {
 
 export interface ClaimFile {
   path: string
-  doc_type: string // invoice | contract_boq | coc | delivery_note | other
+  doc_type: string // invoice | contract_boq | change_order | coc | delivery_note | other
 }
 
 export interface Claim {
@@ -85,6 +85,8 @@ export interface CocDoc {
   contract_start_date?: string
   contract_end_date?: string
   contract_value_with_vat?: number
+  change_order_value?: number // قيمة طلب التغيير as printed; 0 = not printed (or "no change" — the rule tells them apart)
+  final_contract_value_with_vat?: number // قيمة العقد النهائية (شامل الضريبة); 0 = not printed
   award_letter_no?: string
   site_handover_date?: string
   has_delay: boolean | null
@@ -155,6 +157,33 @@ export interface ContractExtract {
   contract: ContractDoc | null
 }
 
+/** أمر التغيير — an approved change order on the contract, as printed in the
+ *  uploaded letter: amounts are POSITIVE, `direction` carries the sign; an
+ *  extension-only order has a new_end_date and no amount. */
+export interface ChangeOrderDoc {
+  co_no: string
+  co_date: string
+  contract_no: string
+  po_no: string
+  direction: "increase" | "decrease" | ""
+  amount_base: number // excl. VAT; 0 = not printed
+  amount_with_vat: number // incl. VAT; 0 = not printed
+  new_contract_value_base: number
+  new_contract_value_with_vat: number
+  new_end_date: string
+  subject_ar: string
+  page?: number // 1-based page of the change-order document
+  source_file?: string // staged file the order was read from (one letter may carry several)
+}
+
+/** /api/extract/change_order result. An empty list with a looks_like means
+ *  the reader ran fine but the pages hold no change order — looks_like names
+ *  what they resembled ("invoice" | "contract" | "coc" | "receipt" | "unknown"). */
+export interface ChangeOrderExtract {
+  change_orders: ChangeOrderDoc[]
+  looks_like: string
+}
+
 export interface Penalty {
   reason_ar: string
   amount: number
@@ -185,6 +214,7 @@ export interface ClaimDocuments {
   receipt: ReceiptDoc | null
   boq: BoqLine[]
   contract: ContractDoc | null
+  change_orders: ChangeOrderDoc[] // approved change orders filed at step 2; empty = none
   penalties: Penalty[]
   attachments: string[]
   detected_attachments: DetectedAttachment[]

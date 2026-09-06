@@ -1,5 +1,5 @@
 import { emitUnauthorized } from "@/lib/auth-bus"
-import type { Claim, ContractExtract, DetectedAttachment, InvoiceExtract, RunResult, Stage } from "@/types/domain"
+import type { ChangeOrderExtract, Claim, ContractExtract, DetectedAttachment, InvoiceExtract, RunResult, Stage } from "@/types/domain"
 
 /** Build the error for a failed response. A 401 means the session cookie is
  *  gone/invalid — tell the auth layer so ProtectedRoute bounces to /login.
@@ -59,6 +59,17 @@ export const api = {
     const res = await fetch("/api/extract/boq", { method: "POST", body: fd })
     if (!res.ok) throw await failure(res, `extract`, true)
     return res.json() as Promise<ContractExtract | null>
+  },
+  /** Read the change-order file(s) for the step-2 card — one letter per
+   *  order or several orders in one letter, fused and de-duplicated by
+   *  number. An empty list with looks_like set means the pages hold no
+   *  change order; null = no reader (mock engine). */
+  extractChangeOrders: async (files: File[]): Promise<ChangeOrderExtract | null> => {
+    const fd = new FormData()
+    for (const f of files) fd.append("change_order", f)
+    const res = await fetch("/api/extract/change_order", { method: "POST", body: fd })
+    if (!res.ok) throw await failure(res, `extract`, true)
+    return res.json() as Promise<ChangeOrderExtract | null>
   },
   /** Identify uploaded vendor-file documents (CR, zakat, award letter, ...)
    *  and lift their identity fields. Heuristic-only under the mock engine. */
