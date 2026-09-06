@@ -27,8 +27,9 @@ PROJECT_ROOT = Path(__file__).resolve().parents[4]
 
 # Merge priority: the file staged for a document type is the authority for
 # that type's header; later files only fill gaps (a contract that also prints
-# an invoice-like summary must not override the invoice).
-_PRIORITY = {"invoice": 0, "contract_boq": 1, "coc": 2, "delivery_note": 3, "other": 4}
+# an invoice-like summary must not override the invoice; a change order that
+# restates the contract value comes after the contract itself).
+_PRIORITY = {"invoice": 0, "contract_boq": 1, "change_order": 2, "coc": 3, "delivery_note": 4, "other": 5}
 
 
 class GptVisionExtractor:

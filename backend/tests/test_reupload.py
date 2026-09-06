@@ -158,3 +158,101 @@ def test_export_zips_matching_documents_only(monkeypatch):
     names = sorted(zipfile.ZipFile(io.BytesIO(res.content)).namelist())
     assert names == sorted([f"{cid}_Invoice_INV-0342.pdf", "BoQ-RFQ26-042.pdf", f"{cid}_COC_COC-00342.pdf"])
     shutil.rmtree(upload_dir.parent, ignore_errors=True)
+
+
+def test_change_order_slot_replaces_itself_and_survives_the_other_slots(monkeypatch):
+    """Change orders are a set of their own at step 2: a new set replaces the
+    old one; re-uploading the COC or the contract files leaves it alone; the
+    export pack lists it."""
+    import io
+    import zipfile
+
+    upload_dir = submissions.PROJECT_ROOT / "backend" / ".test_uploads" / uuid.uuid4().hex
+    monkeypatch.setattr(submissions, "UPLOAD_DIR", upload_dir)
+    client = TestClient(app)
+    pdf = "application/pdf"
+    created = client.post(
+        "/api/submissions",
+        files=[
+            ("invoice", ("INV-0342.pdf", b"i", pdf)),
+            ("contract_boq", ("Contract-RFQ26-042.pdf", b"b", pdf)),
+            ("change_order", ("CO-01.pdf", b"1", pdf)),
+            ("change_order", ("CO-02.pdf", b"2", pdf)),
+        ],
+    ).json()
+    cid = created["id"]
+    assert sorted(p.rsplit("/", 1)[-1] for p in _files(created, "change_order")) == ["CO-01.pdf", "CO-02.pdf"]
+    assert [p.rsplit("/", 1)[-1] for p in _files(created, "contract_boq")] == ["Contract-RFQ26-042.pdf"]
+
+    # a new change-order set replaces the old one — record and files
+    updated = client.post(f"/api/submissions/{cid}", files=[("change_order", ("CO-03.pdf", b"3", pdf))]).json()
+    assert [p.rsplit("/", 1)[-1] for p in _files(updated, "change_order")] == ["CO-03.pdf"]
+    assert not (upload_dir / cid / "CO-01.pdf").exists() and not (upload_dir / cid / "CO-02.pdf").exists()
+    assert [p.rsplit("/", 1)[-1] for p in _files(updated, "contract_boq")] == ["Contract-RFQ26-042.pdf"]
+
+    # re-uploading the COC keeps the change orders; so do new contract files
+    updated = client.post(f"/api/submissions/{cid}", files={"coc": ("COC.pdf", b"c", pdf)}).json()
+    assert [p.rsplit("/", 1)[-1] for p in _files(updated, "change_order")] == ["CO-03.pdf"]
+    updated = client.post(
+        f"/api/submissions/{cid}",
+        files=[("contract_boq", ("Contract-v2.pdf", b"b2", pdf)), ("contract_boq", ("BoQ-v2.pdf", b"q2", pdf))],
+    ).json()
+    assert [p.rsplit("/", 1)[-1] for p in _files(updated, "change_order")] == ["CO-03.pdf"]
+    assert sorted(p.rsplit("/", 1)[-1] for p in _files(updated, "contract_boq")) == ["BoQ-v2.pdf", "Contract-v2.pdf"]
+    assert (upload_dir / cid / "CO-03.pdf").read_bytes() == b"3"
+
+    # the export pack lists the change order next to the contract documents
+    res = client.get(f"/api/claims/{cid}/export")
+    names = sorted(zipfile.ZipFile(io.BytesIO(res.content)).namelist())
+    assert names == sorted([f"{cid}_Invoice_INV-0342.pdf", "BoQ-v2.pdf", "Contract-v2.pdf", f"{cid}_ChangeOrder_CO-03.pdf", f"{cid}_COC_COC.pdf"])
+    shutil.rmtree(upload_dir.parent, ignore_errors=True)
+
+
+def test_extract_change_order_reads_the_slot_and_names_a_misfiled_document(monkeypatch):
+    """/api/extract/change_order on the gpt engine (reader mocked): the
+    orders read come back with their pages; a COC dropped into the slot
+    comes back empty with looks_like naming it, so the wizard can say so."""
+    from types import SimpleNamespace
+
+    from app.api import routes
+    from app.services.extraction import gpt_vision as gv
+
+    upload_dir = submissions.PROJECT_ROOT / "backend" / ".test_uploads" / uuid.uuid4().hex
+    monkeypatch.setattr(submissions, "UPLOAD_DIR", upload_dir)
+    monkeypatch.setattr(routes, "get_settings", lambda: SimpleNamespace(extractor_engine="gpt"))
+    client = TestClient(app)
+    pdf = "application/pdf"
+
+    def fake_read_files(files):
+        out = []
+        for path, doc_type in files:
+            assert doc_type == "change_order"
+            if path.name.startswith("CO-"):
+                read = gv.validate_read({"change_orders": [
+                    {"co_no": path.stem, "co_date": "2026-07-01", "contract_no": "RFQ26/042", "po_no": "PO26-00214", "direction": "increase",
+                     "amount_base": 62000.0, "amount_with_vat": 71300.0, "new_contract_value_base": 682000.0, "new_contract_value_with_vat": 784300.0,
+                     "new_end_date": "", "subject_ar": "إضافة أعمال", "page": 1}]})
+            else:
+                read = gv.validate_read({"coc": {"coc_no": "COC-000000355", "claim_amount": 230000.0, "page": 1}})
+            gv.stamp_source(read["docs"], path.name)  # what the real reader does on every file
+            out.append(read)
+        return out
+
+    monkeypatch.setattr(gv, "read_files", fake_read_files)
+    res = client.post("/api/extract/change_order", files=[("change_order", ("CO-01.pdf", b"1", pdf)), ("change_order", ("CO-02.pdf", b"2", pdf))])
+    assert res.status_code == 200, res.text
+    body = res.json()
+    assert [c["co_no"] for c in body["change_orders"]] == ["CO-01", "CO-02"] and body["looks_like"] == ""
+    assert body["change_orders"][0]["source_file"] == "CO-01.pdf" and body["change_orders"][0]["page"] == 1
+    assert body["change_orders"][0]["amount_with_vat"] == 71300.0
+
+    res = client.post("/api/extract/change_order", files=[("change_order", ("COC-Alwaha.pdf", b"c", pdf))])
+    assert res.json() == {"change_orders": [], "looks_like": "coc"}
+    assert not any((upload_dir / "_prefill").glob("*/*")) if (upload_dir / "_prefill").exists() else True  # prefill copies discarded
+    shutil.rmtree(upload_dir.parent, ignore_errors=True)
+
+
+def test_extract_change_order_is_null_on_the_mock_engine():
+    client = TestClient(app)
+    res = client.post("/api/extract/change_order", files=[("change_order", ("CO-01.pdf", b"1", "application/pdf"))])
+    assert res.status_code == 200 and res.json() is None

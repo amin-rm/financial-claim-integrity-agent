@@ -14,7 +14,19 @@ from app.api.deps import require_session
 from app.core.config import get_settings
 from pydantic import BaseModel
 
-from app.domain.models import BoqLine, Claim, ClaimType, ContractDoc, ContractKind, DetectedAttachment, InvoiceDoc, Penalty, RunResult, Verdict
+from app.domain.models import (
+    BoqLine,
+    ChangeOrderDoc,
+    Claim,
+    ClaimType,
+    ContractDoc,
+    ContractKind,
+    DetectedAttachment,
+    InvoiceDoc,
+    Penalty,
+    RunResult,
+    Verdict,
+)
 from app.services import store
 from app.domain.stages import STAGES, Stage
 from app.services import pipeline, submissions
@@ -120,8 +132,8 @@ def latest_run(claim_id: str) -> RunResult | None:
 # Documents the matching gates read, in pack order. Pre-finance attachments
 # (CR, GOSI, Zakat, bank letter...) are compliance proofs, not matching inputs,
 # and stay out of the export.
-_EXPORT_DOC_TYPES = ("invoice", "contract_boq", "coc", "delivery_note")
-_EXPORT_LABELS = {"invoice": "Invoice", "coc": "COC", "delivery_note": "DeliveryNote"}
+_EXPORT_DOC_TYPES = ("invoice", "contract_boq", "change_order", "coc", "delivery_note")
+_EXPORT_LABELS = {"invoice": "Invoice", "change_order": "ChangeOrder", "coc": "COC", "delivery_note": "DeliveryNote"}
 
 
 def export_entries(claim: Claim) -> list[tuple[str, Path]]:
@@ -328,6 +340,42 @@ def extract_boq(contract_boq: list[UploadFile] = File(...)) -> ContractExtract |
     return ContractExtract(boq=docs.boq, contract=docs.contract) if docs else None
 
 
+class ChangeOrderExtract(BaseModel):
+    """What the step-2 change-order read yields. An empty list with a
+    ``looks_like`` names what the pages held instead (invoice | contract |
+    coc | receipt | unknown) so the wizard can say "this is not a change
+    order" rather than leave an empty card."""
+
+    change_orders: list[ChangeOrderDoc] = []
+    looks_like: str = ""
+
+
+@router.post("/extract/change_order", response_model=ChangeOrderExtract | None)
+def extract_change_order(change_order: list[UploadFile] = File(...)) -> ChangeOrderExtract | None:
+    """Read the change-order file(s) on their own — powers the step-2
+    change-order card (number, date, direction, amounts, new value, new end
+    date, each with its page). One letter may carry several orders; several
+    files are read in parallel and fused, de-duplicated by number.
+
+    Null means "no reader available" (mock engine).
+    """
+    docs = _read_many([u for u in change_order if u.filename], "change_order")
+    if docs is None:
+        return None
+    if docs.change_orders:
+        return ChangeOrderExtract(change_orders=docs.change_orders)
+    inv = docs.invoice
+    looks_like = (
+        "invoice"
+        if inv is not None and (inv.invoice_no or inv.total_with_vat or inv.lines)
+        else "contract" if (docs.contract or docs.boq)
+        else "coc" if docs.coc
+        else "receipt" if docs.receipt
+        else "unknown"
+    )
+    return ChangeOrderExtract(change_orders=[], looks_like=looks_like)
+
+
 def _read_many(uploads: list[UploadFile], doc_type: str):
     """Several uploaded files of one document type → ONE ClaimDocuments
     (headers: first read wins, lines concatenate, BoQ codes de-duplicated);
@@ -432,9 +480,11 @@ def create_submission(
     attachments: str = Form("[]"),  # JSON list of attachment names as filed
     # Document files, one slot per doc_type the extractor understands. The
     # contract/BoQ slot takes SEVERAL files (contract, BoQ, appendices) that
-    # the extractor fuses into one contract view.
+    # the extractor fuses into one contract view; the change-order slot takes
+    # several too (one letter per order, or several orders in one letter).
     invoice: UploadFile | None = File(None),
     contract_boq: list[UploadFile] = File(default=[]),
+    change_order: list[UploadFile] = File(default=[]),
     coc: UploadFile | None = File(None),
     delivery_note: UploadFile | None = File(None),
     other: list[UploadFile] = File(default=[]),
@@ -452,6 +502,9 @@ def create_submission(
     ]
     source_files += [
         submissions.stage_file(claim_id, upload, "contract_boq") for upload in contract_boq if upload.filename
+    ]
+    source_files += [
+        submissions.stage_file(claim_id, upload, "change_order") for upload in change_order if upload.filename
     ]
     source_files += [
         submissions.stage_file(claim_id, upload, "other") for upload in other if upload.filename
@@ -524,9 +577,11 @@ def update_submission(
     attachment_docs: list[UploadFile] = File(default=[]),
     # Documents attached at their gate's step; re-uploading replaces the slot.
     # contract_boq is a SET of files (contract, BoQ, appendices): a new set
-    # replaces the whole previous set.
+    # replaces the whole previous set. change_order is a set of its own —
+    # never mixed into the contract/BoQ slot, and untouched by it.
     invoice: UploadFile | None = File(None),
     contract_boq: list[UploadFile] = File(default=[]),
+    change_order: list[UploadFile] = File(default=[]),
     coc: UploadFile | None = File(None),
     delivery_note: UploadFile | None = File(None),
     other: list[UploadFile] = File(default=[]),
@@ -556,6 +611,10 @@ def update_submission(
     if real_cb:
         submissions.drop_files(claim, lambda f: f.doc_type == "contract_boq")
         claim.source_files += [submissions.stage_file(claim_id, upload, "contract_boq") for upload in real_cb]
+    real_co = [u for u in change_order if u.filename]
+    if real_co:
+        submissions.drop_files(claim, lambda f: f.doc_type == "change_order")
+        claim.source_files += [submissions.stage_file(claim_id, upload, "change_order") for upload in real_co]
     real_other = [u for u in other if u.filename]
     if real_other:
         submissions.drop_files(claim, lambda f: f.doc_type == "other")
