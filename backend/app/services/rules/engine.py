@@ -1128,8 +1128,10 @@ def coc_change_order(claim: Claim, params: dict) -> CheckOutcome:
             evidence=evidence,
         )
 
-    def _eq(a: float, b: float) -> bool:
-        return abs(a - b) <= _CO_TOL or abs(abs(a) - abs(b)) <= _CO_TOL  # a decrease may print signed or absolute
+    def _eq(printed_value: float, target: float) -> bool:
+        # The print may carry a decrease as an absolute figure; a printed
+        # MINUS is a fact, never matched against a positive sum.
+        return abs(printed_value - target) <= _CO_TOL or (printed_value > 0 and target < 0 and abs(printed_value + target) <= _CO_TOL)
 
     basis = "with_vat" if _eq(printed, sum_with_vat) else "base" if _eq(printed, sum_base) else None
     evidence["basis"] = basis

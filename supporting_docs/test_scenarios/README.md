@@ -169,7 +169,7 @@ README; the headline runs:
 | `ChangeOrder-Alwaha-CO-01_increase.pdf` (+62,000 base / +71,300 incl. VAT) | `COC-Alwaha_with-change.pdf` (71,300 / 784,300) | gate 2 shows the amended value 682,000; gate 3 `COC includes the change order value` **passes** |
 | same CO-01 | `COC-Alwaha_without-change.pdf` (0.00 / 713,000) | gate 3 **fails**: "the COC was issued without the change order" — the client's case |
 | same CO-01 | `COC-Alwaha_wrong-final.pdf` (71,300 / 774,300) | gate 3 **fails**: change value right, final value should be 784,300 |
-| CO-01 + `ChangeOrder-Alwaha-CO-02_decrease.pdf` (or `…CO-04_two-in-one.pdf`) | `COC-Alwaha_latest-only.pdf` (−35,650 / 677,350) | gate 3 **warns**: equals CO-02 alone, CO-01 not included |
+| CO-01 + `ChangeOrder-Alwaha-CO-02_decrease.pdf` (or `…CO-04_two-in-one.pdf`) | `COC-Alwaha_latest-only.pdf` (−28,520 / 684,480) | gate 3 **warns**: equals CO-02 alone, CO-01 not included |
 | `ChangeOrder-Alwaha-CO-03_extension.pdf` (end → 2027-01-31) | `COC-Alwaha_without-change.pdf` | gate 2 notes the extension; gate 4 delay checks cite the amended end date |
 | `ChangeOrder-Alwaha-CO-99_other-contract.pdf` | any | gate 2 **fails**: the order references RFQ26/099, excluded from the ceiling |
 | none | `COC-Alwaha_change-no-doc.pdf` (71,300 / 784,300) | gate 3 **warns**: the COC reflects a change order that is not in the file |

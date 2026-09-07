@@ -4,6 +4,10 @@ list items, de-duplication by number, the key-field verify on a list
 section, the text-layer witnesses (identifier and arithmetic), and the ERP
 merge. Model calls are exercised by the live verification step, not here."""
 
+from pathlib import Path
+
+import pytest
+
 from app.domain.models import ChangeOrderDoc, Claim, ClaimDocuments
 from app.services.extraction import gpt_vision as gv
 from app.services.extraction import text_layer as tl
@@ -126,7 +130,7 @@ def test_key_fields_land_on_the_change_order_with_the_same_number(monkeypatch):
     a = _read(change_orders=[_co()])["docs"]
     b = _read(change_orders=[_co(amount_with_vat=71800.0)])["docs"]
     assert not gv._same(a, b) and gv._same(gv._without_key_fields(a), gv._without_key_fields(b))
-    c = _read(change_orders=[_co(po_no="PO26-00241")])["docs"]  # a reference slip still is
+    c = _read(change_orders=[_co(new_end_date="2027-01-31")])["docs"]  # a field the verify read does not settle still is
     assert not gv._same(gv._without_key_fields(a), gv._without_key_fields(c))
 
 
@@ -192,6 +196,12 @@ def test_a_digit_slip_in_the_coc_change_fields_is_rescued_the_same_silent_way():
     docs = {"coc": _coc(change_order_value=-35560.0, final_contract_value_with_vat=677350.0)}
     tl.reconcile(docs, text)
     assert docs["coc"]["change_order_value"] == -35650.0
+    # the minus the RTL print pushes behind the digits ("35,650.00-") and the
+    # reader drops: restored when the text carries it and the sum then adds up
+    docs = {"coc": _coc(change_order_value=35650.0, final_contract_value_with_vat=677350.0)}
+    assert tl.reconcile(docs, text) == ["coc.change_order_value: 35650.0 -> -35650.0 (printed minus)"]
+    docs = {"coc": _coc(change_order_value=35650.0, final_contract_value_with_vat=748650.0)}  # an increase that adds up: no flip
+    assert tl.reconcile(docs, text.replace("-35,650.00", "35,650.00")) == [] and docs["coc"]["change_order_value"] == 35650.0
     # the two arithmetic groups are gated on their own: the claim side is
     # repaired even when the change side genuinely does not add up
     docs = {"coc": _coc(claim_amount=2300000.0, final_contract_value_with_vat=774300.0)}  # the wrong-final fixture, plus a slip
@@ -200,6 +210,23 @@ def test_a_digit_slip_in_the_coc_change_fields_is_rescued_the_same_silent_way():
     # a COC without the change fields, or with 0.00 (the client's case), has no gate on them
     assert tl.coc_change_consistent(_coc(change_order_value=0.0, final_contract_value_with_vat=713000.0)) is None
     assert tl.coc_consistent(_coc()) is True and tl.coc_consistent(_coc(change_order_value=62000.0)) is True  # excl-VAT print also adds up
+
+
+LATEST_ONLY = Path(__file__).resolve().parents[2] / "supporting_docs" / "test_scenarios" / "demo-vendor" / "change-orders" / "COC-Alwaha_latest-only.pdf"
+
+
+@pytest.mark.skipif(not LATEST_ONLY.exists(), reason="fixture COC absent")
+def test_real_fixture_restores_the_minus_the_rtl_print_hides():
+    """The latest-only COC prints قيمة طلب التغيير as −28,520.00; the RTL
+    layout leaves "28520.00 - :" in the text layer and the vision read
+    returns +28,520 (seen live, 2026-09-07). The witness puts the sign back."""
+    pytest.importorskip("pypdfium2")
+    text = tl.pages_text(LATEST_ONLY, 0, 1)
+    assert tl.printed_negative(tl.normalize(text), 28520.0)
+    assert not tl.printed_negative(tl.normalize(text), 684480.0)  # the final value is printed positive
+    docs = {"coc": {"coc_no": "COC-000000355", "contract_value_with_vat": 713000.0, "change_order_value": 28520.0, "final_contract_value_with_vat": 684480.0}}
+    assert tl.reconcile(docs, text) == ["coc.change_order_value: 28520.0 -> -28520.0 (printed minus)"]
+    assert docs["coc"]["change_order_value"] == -28520.0
 
 
 # ── ERP merge ────────────────────────────────────────────────────────────

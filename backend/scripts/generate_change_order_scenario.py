@@ -6,8 +6,8 @@ constants it imports; its own fixtures are never touched):
 
   ChangeOrder-Alwaha-CO-01_increase.pdf     +62,000.00 base (10%), +71,300.00 incl.
                                             VAT -> 682,000.00 / 784,300.00
-  ChangeOrder-Alwaha-CO-02_decrease.pdf     −31,000.00 base (5%), −35,650.00 incl.
-                                            VAT, after CO-01 -> 651,000.00 / 748,650.00
+  ChangeOrder-Alwaha-CO-02_decrease.pdf     −24,800.00 base (4%), −28,520.00 incl.
+                                            VAT, after CO-01 -> 657,200.00 / 755,780.00
   ChangeOrder-Alwaha-CO-03_extension.pdf    no value; contract end 2026-11-30 -> 2027-01-31
   ChangeOrder-Alwaha-CO-04_two-in-one.pdf   ONE letter, CO-01 on page 1 and CO-02 on page 2
   ChangeOrder-Alwaha-CO-99_other-contract.pdf  references RFQ26/099 / PO26-00299 (excluded)
@@ -15,7 +15,7 @@ constants it imports; its own fixtures are never touched):
 
   COC-Alwaha_with-change.pdf      قيمة طلب التغيير 71,300.00 / قيمة العقد النهائية 784,300.00
   COC-Alwaha_without-change.pdf   0.00 / 713,000.00 — the client's failure case
-  COC-Alwaha_latest-only.pdf      −35,650.00 / 677,350.00 — only CO-02 was logged
+  COC-Alwaha_latest-only.pdf      −28,520.00 / 684,480.00 — only CO-02 was logged
   COC-Alwaha_wrong-final.pdf      71,300.00 / 774,300.00 — final value off by 10,000
   COC-Alwaha_change-no-doc.pdf    71,300.00 / 784,300.00 — for the run WITHOUT any
                                   change order uploaded
@@ -60,18 +60,21 @@ VAT_RATE = 0.15
 ORIGINAL_END = "2026-11-30"
 NEW_END = "2027-01-31"
 
-# CO-01: +10% of the original value; CO-02: −5%, issued after CO-01.
+# CO-01: +10% of the original value; CO-02: −4%, issued after CO-01. (Not
+# −5%: the net of +10% / −5% would equal CO-02's own figure, and a COC
+# printing CO-02 alone would look like the sum — a fixture coincidence, not
+# a case.)
 CO01_BASE = round(CONTRACT_BASE * 0.10, 2)  # 62,000.00
 CO01_VAT = round(CO01_BASE * VAT_RATE, 2)  # 9,300.00
 CO01_TOTAL = round(CO01_BASE + CO01_VAT, 2)  # 71,300.00
 CO01_NEW_BASE = round(CONTRACT_BASE + CO01_BASE, 2)  # 682,000.00
 CO01_NEW_TOTAL = round(CONTRACT_TOTAL + CO01_TOTAL, 2)  # 784,300.00
 
-CO02_BASE = round(CONTRACT_BASE * 0.05, 2)  # 31,000.00
-CO02_VAT = round(CO02_BASE * VAT_RATE, 2)  # 4,650.00
-CO02_TOTAL = round(CO02_BASE + CO02_VAT, 2)  # 35,650.00
-CO02_NEW_BASE = round(CO01_NEW_BASE - CO02_BASE, 2)  # 651,000.00
-CO02_NEW_TOTAL = round(CO01_NEW_TOTAL - CO02_TOTAL, 2)  # 748,650.00
+CO02_BASE = round(CONTRACT_BASE * 0.04, 2)  # 24,800.00
+CO02_VAT = round(CO02_BASE * VAT_RATE, 2)  # 3,720.00
+CO02_TOTAL = round(CO02_BASE + CO02_VAT, 2)  # 28,520.00
+CO02_NEW_BASE = round(CO01_NEW_BASE - CO02_BASE, 2)  # 657,200.00
+CO02_NEW_TOTAL = round(CO01_NEW_TOTAL - CO02_TOTAL, 2)  # 755,780.00
 
 CO99_BASE = 25_000.00
 CO99_VAT = round(CO99_BASE * VAT_RATE, 2)
@@ -80,7 +83,7 @@ CO99_TOTAL = round(CO99_BASE + CO99_VAT, 2)
 # COC figures (the claim is unchanged: 200,000.00 base)
 COC_WITH_CHANGE = (CO01_TOTAL, CO01_NEW_TOTAL)  # 71,300.00 / 784,300.00
 COC_WITHOUT_CHANGE = (0.0, CONTRACT_TOTAL)  # 0.00 / 713,000.00
-COC_LATEST_ONLY = (-CO02_TOTAL, round(CONTRACT_TOTAL - CO02_TOTAL, 2))  # −35,650.00 / 677,350.00
+COC_LATEST_ONLY = (-CO02_TOTAL, round(CONTRACT_TOTAL - CO02_TOTAL, 2))  # −28,520.00 / 684,480.00
 COC_WRONG_FINAL = (CO01_TOTAL, round(CO01_NEW_TOTAL - 10_000.00, 2))  # 71,300.00 / 774,300.00
 
 
@@ -194,9 +197,9 @@ CO01 = dict(
 )
 CO02 = dict(
     co_no="CO-02", co_date="2026-07-20", kind="decrease",
-    subject="حذف أعمال: إلغاء بند الفواصل المكتبية الزجاجية (OF-502) لفرع الرياض الرئيسي",
-    reason="لعدم الحاجة إلى الفواصل الزجاجية بعد تعديل المخطط الداخلي للفرع الرئيسي، يُحذف البند المذكور من نطاق التوريد "
-           "وتُخفض قيمة العقد بقيمته.",
+    subject="حذف أعمال: إلغاء 62 متراً طولياً من بند الفواصل المكتبية الزجاجية (OF-502) لفرع الرياض الرئيسي",
+    reason="لعدم الحاجة إلى جزء من الفواصل الزجاجية بعد تعديل المخطط الداخلي للفرع الرئيسي، تُحذف الكمية المذكورة من نطاق التوريد "
+           "وتُخفض قيمة العقد بقيمتها.",
     amount_base=CO02_BASE,
     old_base=CO01_NEW_BASE,
     prior_note=f'<p class="clause">ملاحظة: قيمة العقد قبل هذا التعديل هي القيمة بعد أمر التغيير رقم <span dir="ltr">CO-01</span> '
@@ -255,7 +258,7 @@ it (قيمة طلب التغيير 0.00, قيمة العقد النهائية st
 | File | What it is | Value excl. / incl. VAT | New contract value |
 | --- | --- | --- | --- |
 | `ChangeOrder-Alwaha-CO-01_increase.pdf` | CO-01, {CO01["co_date"]}: additional works (10%) | +{CO01_BASE:,.2f} / +{CO01_TOTAL:,.2f} | {CO01_NEW_BASE:,.2f} / {CO01_NEW_TOTAL:,.2f} |
-| `ChangeOrder-Alwaha-CO-02_decrease.pdf` | CO-02, {CO02["co_date"]}: omitted works (5%), after CO-01 | −{CO02_BASE:,.2f} / −{CO02_TOTAL:,.2f} | {CO02_NEW_BASE:,.2f} / {CO02_NEW_TOTAL:,.2f} |
+| `ChangeOrder-Alwaha-CO-02_decrease.pdf` | CO-02, {CO02["co_date"]}: omitted works (4%), after CO-01 | −{CO02_BASE:,.2f} / −{CO02_TOTAL:,.2f} | {CO02_NEW_BASE:,.2f} / {CO02_NEW_TOTAL:,.2f} |
 | `ChangeOrder-Alwaha-CO-03_extension.pdf` | CO-03, {CO03["co_date"]}: extension, no value | — | end {ORIGINAL_END} → {NEW_END} |
 | `ChangeOrder-Alwaha-CO-04_two-in-one.pdf` | ONE letter: CO-01 (p.1) and CO-02 (p.2) | as above | as above |
 | `ChangeOrder-Alwaha-CO-99_other-contract.pdf` | CO-99 on RFQ26/099 / PO26-00299 — NOT this contract | +{CO99_BASE:,.2f} / +{CO99_TOTAL:,.2f} | excluded |

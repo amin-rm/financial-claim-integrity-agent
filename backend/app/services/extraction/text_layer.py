@@ -183,6 +183,30 @@ def contains_amount(norm_text: str, v: float) -> bool:
     return any(_bounded(norm_text, f) for f in amount_forms(v))
 
 
+_MINUS = ("-", "−", "–")
+
+
+def printed_negative(norm_text: str, v: float) -> bool:
+    """Whether the figure occurs in the text ONLY with a minus attached —
+    in front of it ("-35650.00"), or behind it with the spacing an RTL
+    layout leaves ("35650.00 - :") — never bare. False when it is absent
+    or printed positive anywhere."""
+    seen = negative = 0
+    for form in amount_forms(abs(v)):
+        i = norm_text.find(form)
+        while i != -1:
+            before = norm_text[i - 1] if i > 0 else ""
+            end = i + len(form)
+            after = norm_text[end] if end < len(norm_text) else ""
+            if not before.isdigit() and not after.isdigit() and after != ".":
+                seen += 1
+                trailing = norm_text[end:end + 3].lstrip(" ")
+                if before in _MINUS or (trailing[:1] in _MINUS and not trailing[1:2].isdigit()):
+                    negative += 1
+            i = norm_text.find(form, i + 1)
+    return seen > 0 and negative == seen
+
+
 def contains_identifier(norm_text: str, ident: str) -> bool:
     """The identifier as printed ("inv-2026-0342"), or — spacing and
     punctuation aside — its digit runs in sequence in the text's digit runs."""
@@ -501,6 +525,14 @@ def _reconcile_coc(coc: dict[str, Any], norm: str) -> list[str]:
         (coc_claim_consistent, ("claim_amount", "claim_net", "vat_amount")),
         (coc_change_consistent, ("final_contract_value_with_vat", "change_order_value", "contract_value_with_vat")),
     )
+    # A decrease prints its change value with a minus that the RTL layout
+    # pushes to the far side of the digits ("35,650.00-"), and the reader
+    # drops it. The text layer keeps the sign where it is: when every
+    # occurrence of the figure is printed negative, the value IS negative.
+    change = _f(coc.get("change_order_value"))
+    if change > 0 and printed_negative(norm, change):
+        changed.append(f"coc.change_order_value: {change!r} -> {-change!r} (printed minus)")
+        coc["change_order_value"] = -change
     for consistent, keys in groups:
         if consistent(coc) is not False:
             continue

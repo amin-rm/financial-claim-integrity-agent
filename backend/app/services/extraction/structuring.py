@@ -127,8 +127,9 @@ RULES
   amount_with_vat = the change value excl. / incl. VAT as POSITIVE numbers
   (the direction carries the sign), each only when printed as such;
   new_contract_value_base / new_contract_value_with_vat = the contract value
-  AFTER the change when printed; new_end_date = the new completion date when
-  the order extends the term; subject_ar = موضوع أمر التغيير as printed;
+  AFTER the change when printed; new_end_date = the NEW completion date only
+  when the order itself extends the term (an unchanged "until …" date is
+  the existing deadline, not a new one: ""); subject_ar = موضوع أمر التغيير as printed;
   page = the [[PAGE n]] marker the order sits under. A change order that
   restates the ORIGINAL contract value is not a contract: leave "contract"
   null and "boq" empty for it. Empty list when none is present.

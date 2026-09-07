@@ -17,7 +17,7 @@ it (قيمة طلب التغيير 0.00, قيمة العقد النهائية st
 | File | What it is | Value excl. / incl. VAT | New contract value |
 | --- | --- | --- | --- |
 | `ChangeOrder-Alwaha-CO-01_increase.pdf` | CO-01, 2026-07-01: additional works (10%) | +62,000.00 / +71,300.00 | 682,000.00 / 784,300.00 |
-| `ChangeOrder-Alwaha-CO-02_decrease.pdf` | CO-02, 2026-07-20: omitted works (5%), after CO-01 | −31,000.00 / −35,650.00 | 651,000.00 / 748,650.00 |
+| `ChangeOrder-Alwaha-CO-02_decrease.pdf` | CO-02, 2026-07-20: omitted works (4%), after CO-01 | −24,800.00 / −28,520.00 | 657,200.00 / 755,780.00 |
 | `ChangeOrder-Alwaha-CO-03_extension.pdf` | CO-03, 2026-08-01: extension, no value | — | end 2026-11-30 → 2027-01-31 |
 | `ChangeOrder-Alwaha-CO-04_two-in-one.pdf` | ONE letter: CO-01 (p.1) and CO-02 (p.2) | as above | as above |
 | `ChangeOrder-Alwaha-CO-99_other-contract.pdf` | CO-99 on RFQ26/099 / PO26-00299 — NOT this contract | +25,000.00 / +28,750.00 | excluded |
@@ -32,7 +32,7 @@ contract end 2026-11-30, COC date 2026-06-18.
 | --- | --- | --- | --- |
 | `COC-Alwaha_with-change.pdf` | 71,300.00 | 784,300.00 | CO-01 included (incl. VAT) |
 | `COC-Alwaha_without-change.pdf` | 0.00 | 713,000.00 | the client's failure case |
-| `COC-Alwaha_latest-only.pdf` | -35,650.00 | 677,350.00 | only CO-02 was logged |
+| `COC-Alwaha_latest-only.pdf` | -28,520.00 | 684,480.00 | only CO-02 was logged |
 | `COC-Alwaha_wrong-final.pdf` | 71,300.00 | 774,300.00 | change right, final off by 10,000 |
 | `COC-Alwaha_change-no-doc.pdf` | 71,300.00 | 784,300.00 | for the run WITHOUT a change order uploaded |
 
@@ -65,9 +65,9 @@ Rules: **A** = `boq.change_order_amends_contract` (gate 2), **B** =
 | CO-01 | `COC-Alwaha_with-change.pdf` | pass | pass (62,000 = the 10% limit) | **pass**, basis incl. VAT | `boq.cumulative_within_contract` evidence shows amended value 682,000.00; `three_way.coc_contract_value` passes on the original 713,000.00 |
 | CO-01 | `COC-Alwaha_without-change.pdf` | pass | pass | **FAIL** — "the COC was issued without the change order", names CO-01, expected 71,300.00 / 784,300.00 | the client's case |
 | CO-01 | `COC-Alwaha_wrong-final.pdf` | pass | pass | **FAIL** — change value right, final 774,300.00 should be 784,300.00 | |
-| CO-01 + CO-02 (two files, or CO-04 two-in-one) | `COC-Alwaha_latest-only.pdf` | pass | pass | **warn** — equals CO-02 alone, CO-01 not included | amended value 651,000.00 |
+| CO-01 + CO-02 (two files, or CO-04 two-in-one) | `COC-Alwaha_latest-only.pdf` | pass | pass | **warn** — equals CO-02 alone, CO-01 not included | amended value 657,200.00 |
 | CO-01 + CO-02 | `COC-Alwaha_without-change.pdf` | pass | pass | **FAIL** — neither included | |
-| CO-01 + CO-02 | `COC-Alwaha_with-change.pdf` | pass | pass | **FAIL** — 71,300.00 matches neither the sum (35,650.00) nor CO-02; equals CO-01 alone → **warn** naming CO-02 | |
+| CO-01 + CO-02 | `COC-Alwaha_with-change.pdf` | pass | pass | **FAIL** — 71,300.00 matches neither the sum (42,780.00) nor CO-02; equals CO-01 alone → **warn** naming CO-02 | |
 | CO-01 + CO-04 (the same CO-01 twice) | `COC-Alwaha_with-change.pdf` | pass, CO-01 counted once | pass | warn (CO-02 from CO-04 missing on the COC) | |
 | CO-03 | `COC-Alwaha_without-change.pdf` | pass, "contract end extended to 2027-01-31" | silent | silent (no value) | `final.delay_from_dates` / `final.coc_contract_end` show `amended_end_date` 2027-01-31; the COC's 2026-11-30 is still accepted |
 | CO-99 | any | **FAIL** — references RFQ26/099, excluded | silent | as "none" | the ceiling stays 620,000.00 |

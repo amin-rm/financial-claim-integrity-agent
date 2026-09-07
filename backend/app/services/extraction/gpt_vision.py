@@ -190,14 +190,17 @@ RULES
   POSITIVE numbers (the direction carries the sign), each only when printed
   as such; new_contract_value_base / new_contract_value_with_vat = the
   contract value AFTER the change (قيمة العقد بعد التعديل / القيمة الجديدة),
-  excl. / incl. VAT, when printed; new_end_date = the new completion date
-  when the order extends the term (تمديد حتى, الموعد الجديد للتسليم) —
-  YYYY-MM-DD if derivable, else as printed; an extension stated only in
-  days ("تمديد ٦٠ يوماً") goes verbatim into subject_ar; subject_ar =
-  موضوع أمر التغيير as printed. Page = the order's own page within THESE
-  pages. A change order that restates the ORIGINAL contract value is not a
-  contract: leave "contract" null and "boq" empty for it. Empty list when
-  no change order is present.
+  excl. / incl. VAT, when printed; new_end_date = the NEW completion date
+  ONLY when the order itself extends or changes the term (تمديد حتى,
+  تاريخ نهاية العقد الجديد, الموعد الجديد للتسليم) — YYYY-MM-DD if
+  derivable, else as printed; an order that restates the CURRENT end date
+  unchanged (مدة العقد دون تغيير — حتى …, "period unchanged") has
+  new_end_date "" — that date is the existing deadline, not a new one; an
+  extension stated only in days ("تمديد ٦٠ يوماً") goes verbatim into
+  subject_ar; subject_ar = موضوع أمر التغيير as printed. Page = the
+  order's own page within THESE pages. A change order that restates the
+  ORIGINAL contract value is not a contract: leave "contract" null and
+  "boq" empty for it. Empty list when no change order is present.
 - Monetary values: plain numbers (no thousands separators, no currency).
 - If no invoice / COC / contract / receipt is present in these pages, set
   that key to null. Omit nothing that is printed.
@@ -234,8 +237,8 @@ Return ONLY this JSON (no fences, no commentary):
           "change_order_value": 0.0, "final_contract_value_with_vat": 0.0} | null,
   "receipt": {"receipt_no": "", "receipt_date": ""} | null,
   "contract": {"contract_no": "", "start_date": "", "end_date": "", "value_base": 0.0, "value_with_vat": 0.0} | null,
-  "change_orders": [{"co_no": "", "co_date": "", "amount_base": 0.0, "amount_with_vat": 0.0,
-                     "new_contract_value_base": 0.0, "new_contract_value_with_vat": 0.0, "new_end_date": ""}]
+  "change_orders": [{"co_no": "", "co_date": "", "contract_no": "", "po_no": "", "amount_base": 0.0, "amount_with_vat": 0.0,
+                     "new_contract_value_base": 0.0, "new_contract_value_with_vat": 0.0}]
 }
 Set a section to null when the pages hold no such document (a tax invoice =
 فاتورة ضريبية; a COC = محضر الإنجاز; a receipt = إشعار تسليم / محضر استلام;
@@ -247,8 +250,8 @@ order that merely QUOTES a contract number/value is not a contract —
 exactly as printed (0.00 stays 0) and coc.final_contract_value_with_vat is
 قيمة العقد النهائية. A change order's amount_base / amount_with_vat are the
 change value excl. / incl. VAT as positive numbers, new_contract_value_* the
-contract value after the change, new_end_date the extended completion date
-when printed.
+contract value after the change, contract_no / po_no the contract and
+purchase order it references, exactly as printed.
 seller_vat_number is the VAT registration number (الرقم الضريبي, 15 digits)
 — not the CR number (السجل التجاري). coc.claim_amount is the claim TOTAL
 INCLUDING VAT (إجمالي المطالبة / شامل الضريبة), never the pre-VAT amount or
@@ -273,7 +276,9 @@ _KEY_FIELDS = {
     ),
     "receipt": ("receipt_no", "receipt_date"),
     "contract": ("contract_no", "start_date", "end_date", "value_base", "value_with_vat"),
-    "change_orders": ("co_no", "co_date", "amount_base", "amount_with_vat", "new_contract_value_base", "new_contract_value_with_vat", "new_end_date"),
+    # Identifiers and figures only: the new end date stays with the full read,
+    # whose rules know an unchanged "until …" date is not a new deadline.
+    "change_orders": ("co_no", "co_date", "contract_no", "po_no", "amount_base", "amount_with_vat", "new_contract_value_base", "new_contract_value_with_vat"),
 }
 _LIST_KEY_SECTIONS = {"change_orders": "co_no"}  # list section -> the field items are matched by
 _MONEY_FIELDS = {
@@ -1203,8 +1208,11 @@ def _read_units(units: list[Unit], client: Any) -> list[dict[str, Any] | None]:
 
 def _file_cache_key(path: Path, data: bytes, *, max_pages: int | None) -> Path:
     s = get_settings()
+    # The verify prompt is part of the stamp too: its values are baked into
+    # the cached merge, so a change to it must re-read as much as a change
+    # to the full read's schema does.
     stamp = (
-        f"{READ_SYSTEM}\x00{vision_model()}\x00{s.gpt_vision_chunk_pages}\x00{max_pages or 0}"
+        f"{READ_SYSTEM}\x00{KEY_FIELDS_SYSTEM}\x00{vision_model()}\x00{s.gpt_vision_chunk_pages}\x00{max_pages or 0}"
         f"\x00img{s.gpt_vision_render_dpi}\x00passes{s.gpt_vision_passes}/{s.gpt_vision_consensus_max_pages}"
         f"\x00verify{int(s.gpt_vision_verify)}\x00text{int(s.gpt_vision_text_layer)}\x00readhint1"
     )
