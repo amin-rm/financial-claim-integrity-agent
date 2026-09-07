@@ -65,6 +65,16 @@ rules:
     severity: warn
     source: { doc: SP-01-04-05-02, ref: "required attachments — خطاب الترسية" }
 
+  # The COC restates when the works started (تاريخ محضر تسليم الموقع /
+  # بداية الخدمة); the commencement minutes filed at step 2 are the record
+  # the contract's term runs from.
+  - id: three_way.coc_site_handover
+    title_en: COC start date matches the commencement minutes
+    title_ar: تاريخ البدء في محضر الإنجاز يطابق محضر بدء الأعمال
+    check: coc_site_handover_matches_minutes
+    severity: warn
+    source: { doc: SP-01-04-05-02, ref: "COC fields — تاريخ محضر تسليم الموقع / بداية الخدمة" }
+
   - id: three_way.billed_vs_received
     title_en: Quantities billed do not exceed quantities received
     title_ar: الكميات المفوترة لا تتجاوز الكميات المستلمة

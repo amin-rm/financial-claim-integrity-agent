@@ -1223,6 +1223,7 @@ def coc_contract_end_matches(claim: Claim, params: dict) -> CheckOutcome:
     evidence: dict = {"coc_end_date": coc_end.isoformat(), "contract_end": end.isoformat()}
     if extension:
         evidence["amended_end_date"] = extension.isoformat()
+    evidence.update(_end_basis(claim)[0])
     # A contract that states a DURATION has its end date derived (anchor +
     # months); a day or two of slack there is not the COC citing another
     # deadline. The rulepack sets the allowance.
@@ -1264,6 +1265,50 @@ def _original_end(claim: Claim) -> date | None:
     return _parse_date(claim.contract_end_date) or (_parse_date(contract.end_date) if contract else None)
 
 
+_ANCHOR_EN = {"commencement_date": "commencement date", "site_handover_date": "site handover date", "signing_date": "signing date"}
+_ANCHOR_AR = {"commencement_date": "تاريخ بدء الأعمال", "site_handover_date": "تاريخ تسليم الموقع", "signing_date": "تاريخ توقيع العقد"}
+
+
+def _end_basis(claim: Claim) -> tuple[dict, str, str]:
+    """When the contract end date in use was COMPUTED (no document prints
+    it: the term clause added to a dated event), the evidence rows and the
+    sentence that let the reviewer trace it — the clause on its page of the
+    contract, the event on its page of the minutes / COC. Empty when the
+    end date was printed, or when the reviewer typed a different one."""
+    c = claim.documents.contract
+    if c is None or c.end_date_derived is None:
+        return {}, "", ""
+    typed = _parse_date(claim.contract_end_date)
+    if typed is not None and typed != _parse_date(c.end_date):
+        return {}, "", ""
+    d, t = c.end_date_derived, c.term
+    period_en = " + ".join(s for s in (f"{d.months} month(s)" if d.months else "", f"{d.days} day(s)" if d.days else "") if s)
+    period_ar = " و".join(s for s in (f"{d.months} شهراً" if d.months else "", f"{d.days} يوماً" if d.days else "") if s)
+    rows: list[dict] = []
+    if t is not None:
+        # Only what the clause states — an empty field is not a row.
+        clause = {
+            "term_months": d.months,
+            "term_days": d.days,
+            "runs_from": t.runs_from,
+            "clause_ref": t.ref,
+            "clause_text": t.text_ar,
+        }
+        rows.append({"document": "contract", "file": t.source_file or c.source_file, "page": t.page, **{k: v for k, v in clause.items() if v}})
+    rows.append({
+        "document": d.anchor_document or "other",
+        "file": d.anchor_file,
+        "page": d.anchor_page,
+        "anchor_event": d.anchor,
+        "anchor_date": d.anchor_date,
+    })
+    ref_en = f" (clause {t.ref})" if t is not None and t.ref else ""
+    ref_ar = f" (البند {t.ref})" if t is not None and t.ref else ""
+    en = f" Contract end {c.end_date} is computed: {_ANCHOR_EN.get(d.anchor, d.anchor)} {d.anchor_date} + {period_en} per the term clause{ref_en}; no document prints it."
+    ar = f" نهاية العقد {c.end_date} محسوبة: {_ANCHOR_AR.get(d.anchor, d.anchor)} {d.anchor_date} + {period_ar} وفق بند مدة العقد{ref_ar}؛ لا يطبعها أي مستند."
+    return {"contract_end_basis": rows}, en, ar
+
+
 @check("coc_award_letter_matches")
 def coc_award_letter_matches(claim: Claim, params: dict) -> CheckOutcome:
     """رقم خطاب الترسية on the COC vs the award letter filed with the claim."""
@@ -1280,6 +1325,157 @@ def coc_award_letter_matches(claim: Claim, params: dict) -> CheckOutcome:
         detail_en=f"COC cites award letter {coc.award_letter_no}; the filed award letter is {ref}.",
         detail_ar=f"يشير المحضر إلى خطاب الترسية {coc.award_letter_no}؛ الخطاب المرفق رقمه {ref}.",
         evidence={"coc_award_letter": coc.award_letter_no, "award_letter": ref},
+    )
+
+
+def _filed(claim: Claim, doc_key: str) -> DetectedAttachment | None:
+    """The first vendor-file document of a kind filed with the claim."""
+    return next((a for a in claim.documents.detected_attachments if a.doc_key == doc_key), None)
+
+
+def _contract_ref_match(a: str, b: str) -> bool:
+    """Contract / tender numbers as printed on different documents: "RFQ24/117"
+    on the letter, "P RFQ24/117" on the minutes, "RFQ24-117" in the header."""
+    ka, kb = _ident_key(a), _ident_key(b)
+    return bool(ka and kb) and (ka == kb or ka.endswith(kb) or kb.endswith(ka))
+
+
+def _money(value: str) -> float:
+    try:
+        return float((value or "").translate(_AR_DIGITS_RULES).replace(",", "").replace(" ", "") or 0)
+    except ValueError:
+        return 0.0
+
+
+@check("contract_package_consistent")
+def contract_package_consistent(claim: Claim, params: dict) -> CheckOutcome:
+    """The award letter and the commencement minutes filed with the contract
+    (step 2) describe THIS contract: the same tender / contract number, the
+    same awarded amount, the same term — and the minutes cite the award
+    letter on file. A mismatch means the wrong document was filed, or the
+    right one for another contract; either way the deadline and the ceiling
+    the later gates run on would be someone else's."""
+    contract = claim.documents.contract
+    letter, minutes = _filed(claim, "award letter"), _filed(claim, "work commencement")
+    if letter is None and minutes is None:
+        return CheckOutcome(
+            ok=None,
+            detail_en="No award letter or commencement minutes filed with the contract.",
+            detail_ar="لم يُرفق خطاب ترسية أو محضر بدء أعمال مع العقد.",
+        )
+    contract_no = (contract.contract_no if contract else "") or claim.po_no or ""
+    value_with_vat = (
+        contract.value_with_vat if contract and contract.value_with_vat
+        else round(claim.contract_value * 1.15, 2) if claim.contract_value else 0.0
+    )
+    term_months = contract.term.months if contract and contract.term else 0
+    own: dict = {k: v for k, v in (("contract_no", contract_no), ("contract_value_with_vat", value_with_vat or None), ("term_months", term_months or None)) if v}
+    evidence: dict = {"contract": own, "vendor_file": []}
+    problems_en: list[str] = []
+    problems_ar: list[str] = []
+    compared = 0
+    keys = ("contract_no", "award_letter_no", "commencement_date", "contract_value_with_vat", "term_months", "reference_no", "issue_date")
+    for a in (letter, minutes):
+        if a is not None:
+            evidence["vendor_file"].append(_doc_entry(a, **{k: a.fields[k] for k in keys if a.fields.get(k)}))
+
+    def compare_ref(a: DetectedAttachment | None, field: str, expected: str, what_en: str, what_ar: str) -> None:
+        nonlocal compared
+        printed = a.fields.get(field) if a else ""
+        if not a or not printed or not expected:
+            return
+        compared += 1
+        if not _contract_ref_match(printed, expected):
+            problems_en.append(f"{_att_label(a)[0]} {what_en} {printed}, not {expected}")
+            problems_ar.append(f"{_att_label(a)[1]} {what_ar} {printed} لا {expected}")
+
+    def compare_amount(a: DetectedAttachment | None) -> None:
+        nonlocal compared
+        printed = _money(a.fields.get("contract_value_with_vat", "")) if a else 0.0
+        if not a or not printed or not value_with_vat:
+            return
+        compared += 1
+        if abs(printed - value_with_vat) > 1.0:
+            problems_en.append(f"{_att_label(a)[0]} states {printed:,.2f} incl. VAT; the contract's value is {value_with_vat:,.2f}")
+            problems_ar.append(f"{_att_label(a)[1]} يذكر {printed:,.2f} شامل الضريبة؛ قيمة العقد {value_with_vat:,.2f}")
+
+    compare_ref(letter, "contract_no", contract_no, "awards tender", "يرسي المنافسة")
+    compare_ref(minutes, "contract_no", contract_no, "is for project", "يخص المشروع")
+    compare_amount(letter)
+    compare_amount(minutes)
+    if letter is not None and letter.fields.get("term_months") and term_months:
+        compared += 1
+        if _money(letter.fields["term_months"]) != term_months:
+            problems_en.append(f"{_att_label(letter)[0]} sets a term of {letter.fields['term_months']} months; the contract's clause says {term_months}")
+            problems_ar.append(f"{_att_label(letter)[1]} يحدد المدة بـ {letter.fields['term_months']} شهراً؛ بند العقد يقول {term_months}")
+    if minutes is not None and letter is not None and minutes.fields.get("award_letter_no") and letter.fields.get("reference_no"):
+        compared += 1
+        if _ident_key(minutes.fields["award_letter_no"]) != _ident_key(letter.fields["reference_no"]):
+            problems_en.append(f"the minutes cite award letter {minutes.fields['award_letter_no']}; the filed letter is {letter.fields['reference_no']}")
+            problems_ar.append(f"يشير المحضر إلى خطاب الترسية {minutes.fields['award_letter_no']}؛ الخطاب المرفق رقمه {letter.fields['reference_no']}")
+    if not compared:
+        return CheckOutcome(
+            ok=None,
+            detail_en="The filed documents print nothing that can be matched against the contract (number, value, term).",
+            detail_ar="لا تطبع المستندات المرفقة ما يمكن مطابقته مع العقد (الرقم، القيمة، المدة).",
+            evidence=evidence,
+        )
+    filed = [a for a in (letter, minutes) if a is not None]
+    filed_en = " and ".join(_att_label(a)[0].split(" — ")[0] for a in filed)
+    filed_ar = " و".join(_att_label(a)[1].split(" — ")[0] for a in filed)
+    agree_en = "match the contract on every value they print" if len(filed) > 1 else "matches the contract on every value it prints"
+    agree_ar = "يطابقان العقد في كل ما يطبعانه" if len(filed) > 1 else "يطابق العقد في كل ما يطبعه"
+    return CheckOutcome(
+        ok=not problems_en,
+        detail_en=("; ".join(problems_en) + ".") if problems_en else f"The {filed_en} {agree_en} (number, value, term).",
+        detail_ar=("؛ ".join(problems_ar) + ".") if problems_ar else f"{filed_ar} {agree_ar} (الرقم، القيمة، المدة).",
+        evidence=evidence,
+    )
+
+
+@check("coc_site_handover_matches_minutes")
+def coc_site_handover_matches_minutes(claim: Claim, params: dict) -> CheckOutcome:
+    """The COC's تاريخ محضر تسليم الموقع / بداية الخدمة is D365's restatement
+    of when the works started; the commencement minutes are the record. The
+    contract's term runs from the minutes — a COC that says otherwise moves
+    the deadline every delay check runs on."""
+    coc = claim.documents.coc
+    if coc is None:
+        return _NO_COC
+    minutes = _filed(claim, "work commencement")
+    if minutes is None:
+        return CheckOutcome(
+            ok=None,
+            detail_en="No commencement minutes filed with the contract (step 2) to compare the COC's start date against.",
+            detail_ar="لم يُرفق محضر بدء الأعمال مع العقد (الخطوة ٢) لمقارنة تاريخ البدء في محضر الإنجاز به.",
+        )
+    start = _parse_date(minutes.fields.get("commencement_date") or minutes.fields.get("issue_date") or "")
+    handover = _parse_date(coc.site_handover_date)
+    if start is None or handover is None:
+        return CheckOutcome(
+            ok=None,
+            detail_en="The COC's site handover date or the minutes' commencement date is not printed — nothing to compare.",
+            detail_ar="تاريخ تسليم الموقع في المحضر أو تاريخ البدء في محضر بدء الأعمال غير مطبوع — لا يوجد ما يُقارن.",
+        )
+    if handover != start and _coc_prints_month_first(claim) and _swap_day_month(handover) == start:
+        handover = _swap_day_month(handover) or handover  # same report, same date order
+    evidence = {
+        "coc_site_handover_date": handover.isoformat(),
+        "vendor_file": [_doc_entry(minutes, commencement_date=start.isoformat())],
+    }
+    if handover == start:
+        return CheckOutcome(
+            ok=True,
+            detail_en=f"The COC's site handover / start date {handover.isoformat()} is the commencement minutes' date.",
+            detail_ar=f"تاريخ تسليم الموقع / بداية الخدمة في محضر الإنجاز {handover.isoformat()} هو تاريخ محضر بدء الأعمال.",
+            evidence=evidence,
+        )
+    apart = (handover - start).days
+    return CheckOutcome(
+        ok=False,
+        detail_en=f"The COC says the works started {handover.isoformat()}; the commencement minutes say {start.isoformat()} ({abs(apart)} day(s) apart). The contract's term runs from the minutes.",
+        detail_ar=f"يذكر محضر الإنجاز أن الأعمال بدأت في {handover.isoformat()} بينما محضر بدء الأعمال يقول {start.isoformat()} (فارق {_days_ar(apart)}). مدة العقد تُحتسب من محضر البدء.",
+        evidence=evidence,
     )
 
 
@@ -1420,8 +1616,12 @@ def delay_from_dates(claim: Claim, params: dict) -> CheckOutcome:
         evidence["amended_end_date"] = end.isoformat()
     if coc is not None:
         evidence["coc_has_delay"] = coc.has_delay
-    ext_en = f" (contract end {original_end.isoformat()} extended to {end.isoformat()} by change order)" if extended else ""
-    ext_ar = f" (نهاية العقد {original_end.isoformat()} مُدِّدت حتى {end.isoformat()} بأمر تغيير)" if extended else ""
+        if coc.delay_days:
+            evidence["coc_delay_days"] = coc.delay_days
+    basis, basis_en, basis_ar = _end_basis(claim)
+    evidence.update(basis)
+    ext_en = (f" (contract end {original_end.isoformat()} extended to {end.isoformat()} by change order)" if extended else "") + basis_en
+    ext_ar = (f" (نهاية العقد {original_end.isoformat()} مُدِّدت حتى {end.isoformat()} بأمر تغيير)" if extended else "") + basis_ar
     if delay <= 0:
         return CheckOutcome(
             ok=True,
@@ -1432,22 +1632,22 @@ def delay_from_dates(claim: Claim, params: dict) -> CheckOutcome:
     if claim.contract_kind is ContractKind.works and coc is not None and coc.has_delay is False:
         return CheckOutcome(
             ok=False,
-            detail_en=f"The dates show {delay} day(s) of delay ({done_label} {done.isoformat()} vs contract end {end.isoformat()}) but the COC declares no delay — contradiction.",
-            detail_ar=f"التواريخ تُظهر تأخيراً قدره {_days_ar(delay)} (تاريخ المحضر {done.isoformat()} مقابل نهاية العقد {end.isoformat()}) بينما يذكر محضر الإنجاز عدم وجود تأخير — تناقض.",
+            detail_en=f"The dates show {delay} day(s) of delay ({done_label} {done.isoformat()} vs contract end {end.isoformat()}) but the COC declares no delay — contradiction.{ext_en}",
+            detail_ar=f"التواريخ تُظهر تأخيراً قدره {_days_ar(delay)} (تاريخ المحضر {done.isoformat()} مقابل نهاية العقد {end.isoformat()}) بينما يذكر محضر الإنجاز عدم وجود تأخير — تناقض.{ext_ar}",
             evidence=evidence,
         )
     if penalties_total <= 0:
         return CheckOutcome(
             ok=False,
             severity_override=Severity.warn,
-            detail_en=f"{delay} day(s) of delay per the dates ({done_label} {done.isoformat()} vs contract end {end.isoformat()}) with no penalty on record — assess the delay penalty under the contract / procurement law.",
-            detail_ar=f"تأخير قدره {_days_ar(delay)} وفق التواريخ (الاستلام {done.isoformat()} مقابل نهاية العقد {end.isoformat()}) دون غرامة مسجلة — يلزم تقدير غرامة التأخير وفق العقد / نظام المنافسات.",
+            detail_en=f"{delay} day(s) of delay per the dates ({done_label} {done.isoformat()} vs contract end {end.isoformat()}) with no penalty on record — assess the delay penalty under the contract / procurement law.{ext_en}",
+            detail_ar=f"تأخير قدره {_days_ar(delay)} وفق التواريخ (الاستلام {done.isoformat()} مقابل نهاية العقد {end.isoformat()}) دون غرامة مسجلة — يلزم تقدير غرامة التأخير وفق العقد / نظام المنافسات.{ext_ar}",
             evidence=evidence,
         )
     return CheckOutcome(
         ok=True,
-        detail_en=f"{delay} day(s) of delay per the dates; penalties totalling {penalties_total:,.2f} are on record.",
-        detail_ar=f"تأخير قدره {_days_ar(delay)} وفق التواريخ؛ غرامات بمجموع {penalties_total:,.2f} مسجلة.",
+        detail_en=f"{delay} day(s) of delay per the dates; penalties totalling {penalties_total:,.2f} are on record.{ext_en}",
+        detail_ar=f"تأخير قدره {_days_ar(delay)} وفق التواريخ؛ غرامات بمجموع {penalties_total:,.2f} مسجلة.{ext_ar}",
         evidence=evidence,
     )
 
@@ -1490,11 +1690,18 @@ def penalties_vs_contract_terms(claim: Claim, params: dict) -> CheckOutcome:
     penalties_total = round(sum(p.amount for p in claim.documents.penalties), 2)
     end, done, done_label = _completion_vs_end(claim)
 
-    term_ar = f"غرامة تأخير {term.rate_percent:g}٪" + {"day": " عن كل يوم", "week": " عن كل أسبوع"}.get(term.per, "")
-    term_en = f"delay penalty {term.rate_percent:g}%" + {"day": " per day", "week": " per week"}.get(term.per, "")
-    if term.basis:
-        term_ar += f" من {term.basis}"
-        term_en += f" of {term.basis}"
+    # A clause that names no rate (the SDB template defers it to the tender
+    # conditions) is described as such — never as "0%", which reads as a
+    # real rate the reviewer would then look for on the page.
+    if term.rate_percent:
+        term_ar = f"غرامة تأخير {term.rate_percent:g}٪" + {"day": " عن كل يوم", "week": " عن كل أسبوع"}.get(term.per, "")
+        term_en = f"delay penalty {term.rate_percent:g}%" + {"day": " per day", "week": " per week"}.get(term.per, "")
+        if term.basis:
+            term_ar += f" من {term.basis}"
+            term_en += f" of {term.basis}"
+    else:
+        term_ar = "غرامة تأخير بنسبة غير محددة في البند (وفق كراسة الشروط)"
+        term_en = "a delay penalty at a rate the clause does not state (per the tender conditions)"
     if cap_percent:
         term_ar += f" بحد أقصى {cap_percent:g}٪"
         term_en += f", capped at {cap_percent:g}%"
@@ -1503,23 +1710,37 @@ def penalties_vs_contract_terms(claim: Claim, params: dict) -> CheckOutcome:
     # cannot be extrapolated to the whole contract — the clause is cited and
     # a penalty demanded, but no figure is invented.
     basis_is_contract = _contract_basis(term)
-    evidence: dict = {
-        "contract_penalty": {
-            "rate_percent": term.rate_percent,
-            "per": term.per or None,
-            "basis": term.basis or None,
-            "cap_percent": cap_percent or None,
-            "clause_ref": term.ref or None,
-        },
-        "penalties_total": penalties_total,
-        **_co_evidence(am),
-    }
+    # Only what the clause states is a row; a field it lacks is not "—".
+    clause: dict = {"rate_percent": term.rate_percent} if term.rate_percent else {"rate": "not_stated"}
+    clause.update({k: v for k, v in (("per", term.per), ("basis", term.basis), ("cap_percent", cap_percent), ("clause_ref", term.ref)) if v})
+    evidence: dict = {"contract_penalty": clause}
+    if end is not None:
+        evidence["contract_end"] = end.isoformat()
+    if done is not None:
+        evidence["completion_date"] = done.isoformat()
+    evidence["penalties_total"] = penalties_total
+    evidence.update(_co_evidence(am))
     if am.end_date and _original_end(claim) is not None and _parse_date(am.end_date) != _original_end(claim):
         evidence["amended_end_date"] = am.end_date
+    evidence.update(_end_basis(claim)[0])
 
+    # The ceiling as an amount — shown whenever it can be valued, since it is
+    # what the recorded total is measured against on every pass.
     cap_amount = round(cap_percent / 100.0 * basis_amount, 2) if cap_percent and basis_amount else 0.0
-    if cap_amount and penalties_total > cap_amount + 0.01:
+    if cap_amount:
+        evidence["cap_basis_amount"] = round(basis_amount, 2)
         evidence["cap_amount"] = cap_amount
+    cap_en = (
+        f" within the ceiling of {cap_percent:g}% of the contract value ({cap_amount:,.2f})" if cap_amount
+        else f"; the {cap_percent:g}% ceiling cannot be valued without a contract value on the claim" if cap_percent
+        else ""
+    )
+    cap_ar = (
+        f" ضمن الحد الأقصى {cap_percent:g}٪ من قيمة العقد ({cap_amount:,.2f})" if cap_amount
+        else f"؛ ولا يمكن تقدير الحد الأقصى {cap_percent:g}٪ دون قيمة عقد في المطالبة" if cap_percent
+        else ""
+    )
+    if cap_amount and penalties_total > cap_amount + 0.01:
         return CheckOutcome(
             ok=False,
             detail_en=(
@@ -1584,17 +1805,25 @@ def penalties_vs_contract_terms(claim: Claim, params: dict) -> CheckOutcome:
             detail_ar=f"الغرامات المسجلة {penalties_total:,.2f} أقل من المتوقع تعاقدياً {expected:,.2f} ({term_ar} × {_days_ar(delay)}).",
             evidence=evidence,
         )
+    if expected:
+        return CheckOutcome(
+            ok=True,
+            detail_en=f"Recorded penalties {penalties_total:,.2f} meet the contract's expected {expected:,.2f} ({term_en} × {delay} day(s) of delay).",
+            detail_ar=f"الغرامات المسجلة {penalties_total:,.2f} توافق المتوقع تعاقدياً {expected:,.2f} ({term_ar} × {_days_ar(delay)}).",
+            evidence=evidence,
+        )
+    # No computable amount: the pass says exactly what was checked — a
+    # penalty exists for the delay and sits under the ceiling — and what
+    # was not: the figure itself.
     return CheckOutcome(
         ok=True,
         detail_en=(
-            f"Recorded penalties {penalties_total:,.2f} are consistent with the contract clause ({term_en})"
-            + (f"; expected ≈ {expected:,.2f}" if expected else "")
-            + "."
+            f"A penalty of {penalties_total:,.2f} is recorded for the {delay} day(s) of delay{cap_en}. "
+            f"The contract sets {term_en}, so the amount itself cannot be verified against the contract."
         ),
         detail_ar=(
-            f"الغرامات المسجلة {penalties_total:,.2f} متسقة مع بند العقد ({term_ar})"
-            + (f"؛ المتوقع ≈ {expected:,.2f}" if expected else "")
-            + "."
+            f"غرامة مسجلة بمبلغ {penalties_total:,.2f} مقابل تأخير قدره {_days_ar(delay)}{cap_ar}. "
+            f"ينص العقد على {term_ar}، فلا يمكن التحقق من المبلغ نفسه مقابل العقد."
         ),
         evidence=evidence,
     )

@@ -28,6 +28,19 @@ rules:
     # report): the +10% / −20% limits on contract amendments.
     source: { doc: Government Tenders and Procurement Law, ref: "Art. 69 — change orders within +10% / −20% of the contract value" }
 
+  # The contract package documents must describe THIS contract: the
+  # commencement minutes (filed with the contract at step 2 — they date the
+  # start of the term) and the award letter (filed with the vendor file at
+  # step 5, per the client's procedure step 6 — it states what was
+  # awarded). Cumulative: the minutes are compared at step 2, the letter
+  # joins on the step-5 run. Silent when neither is filed.
+  - id: boq.contract_package
+    title_en: Contract package documents describe this contract
+    title_ar: مستندات حزمة العقد تخص هذا العقد
+    check: contract_package_consistent
+    severity: fail
+    source: { doc: SP-01-04-05-02, ref: "required attachments — خطاب الترسية / محضر بدء الأعمال" }
+
   - id: boq.cumulative_within_contract
     title_en: Cumulative claims within contract value
     title_ar: إجمالي المطالبات ضمن قيمة العقد

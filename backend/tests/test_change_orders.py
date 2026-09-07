@@ -441,7 +441,9 @@ def test_penalty_cap_basis_uses_the_amended_value():
     assert _gate(claim, "final_check")["final.penalties_vs_contract"].severity is Severity.fail
     claim.documents.change_orders = [_co()]
     p = _gate(claim, "final_check")["final.penalties_vs_contract"]
-    assert p.severity is Severity.ok and p.evidence["amended_contract_value"] == 170500.0 and "cap_amount" not in p.evidence
+    # the ceiling the record was measured against is always on the card — here 20% of the AMENDED value
+    assert p.severity is Severity.ok and p.evidence["amended_contract_value"] == 170500.0
+    assert p.evidence["cap_basis_amount"] == 170500.0 and p.evidence["cap_amount"] == 34100.0
 
 
 def test_no_contract_value_keeps_the_ceiling_unknown_and_limits_silent():

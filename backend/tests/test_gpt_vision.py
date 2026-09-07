@@ -22,14 +22,15 @@ def test_validate_read_rebases_pages_onto_the_file():
         {
             "contract": {"contract_no": "C-1", "page": 2, "penalty_terms": [{"rate_percent": 10.0, "page": 17}]},
             "boq": [{"item_code": "1", "description_ar": "x", "unit_price": 1.0, "quantity": 2.0, "page": None}],
-            "anchors": {"commencement_date": "2026-01-05", "signing_date": None},
+            "anchors": {"commencement_date": "2026-01-05", "signing_date": None, "pages": {"commencement_date": 3}},
         },
         page_offset=20,
     )
     assert out["docs"]["contract"]["page"] == 22
     assert out["docs"]["contract"]["penalty_terms"][0]["page"] == 37
     assert out["docs"]["boq"][0]["page"] == 0  # unknown stays unknown, never offset
-    assert out["anchors"] == {"commencement_date": "2026-01-05", "site_handover_date": "", "signing_date": ""}
+    # only dated anchors survive, each with the page it was printed on, rebased like every other page
+    assert out["anchors"] == {"commencement_date": {"date": "2026-01-05", "page": 23, "source_file": "", "document": ""}}
 
 
 def test_validate_read_drops_boq_header_subtotal_and_recap_rows():
@@ -116,15 +117,35 @@ def test_reconcile_patch_only_remaps_onto_real_boq_codes_and_duration_end_dates(
             "contract": {"contract_no": "C", "end_date": "خمسة أشهر من تاريخ محضر بدء المشروع"},
         }
     )
-    need_codes, need_date = rc.needs(docs, {"commencement_date": "2026-01-05"})
+    anchors = {"commencement_date": {"date": "2026-01-05", "page": 1, "source_file": "minutes.pdf", "document": "work commencement"}}
+    need_codes, need_date = rc.needs(docs, anchors)
     assert need_codes and need_date
-    out = rc.apply_patch(docs, {"invoice_item_codes": {"A": "1", "B": "99"}, "contract_end_date": "2026-06-05"})
+    # the model's date lands only with its working attached — and re-added
+    working = {"end_date_anchor": "commencement_date", "duration_months": 5, "duration_days": 0}
+    out = rc.apply_patch(docs, {"invoice_item_codes": {"A": "1", "B": "99"}, "contract_end_date": "2026-06-05", **working}, anchors)
     assert [l.item_code for l in out.invoice.lines] == ["1", "B"]  # "99" is not a BoQ code
     assert out.contract.end_date == "2026-06-05"
+    assert out.contract.end_date_derived.model_dump() == {
+        "anchor": "commencement_date", "anchor_date": "2026-01-05", "anchor_document": "work commencement",
+        "anchor_file": "minutes.pdf", "anchor_page": 1, "months": 5, "days": 0, "by": "model",
+    }
     # an ISO end date already read from the page is never overwritten
     out.contract.end_date = "2026-07-01"
-    assert rc.apply_patch(out, {"contract_end_date": "2026-06-05"}).contract.end_date == "2026-07-01"
+    assert rc.apply_patch(out, {"contract_end_date": "2026-06-05", **working}, anchors).contract.end_date == "2026-07-01"
     assert rc.needs(out, {}) == (True, False)  # "B" is still unaligned; no anchors -> no date work
+
+
+def test_reconcile_rejects_an_end_date_without_a_basis_or_with_the_wrong_arithmetic():
+    docs = ClaimDocuments.model_validate({"contract": {"contract_no": "C", "end_date": "خمسة أشهر من تاريخ محضر بدء المشروع"}})
+    anchors = {"commencement_date": {"date": "2026-01-05", "page": 1, "source_file": "m.pdf", "document": "work commencement"}}
+    phrase = docs.contract.end_date
+    # no working stated: the old patch shape
+    assert rc.apply_patch(docs, {"contract_end_date": "2026-06-05"}, anchors).contract.end_date == phrase
+    # an anchor we never gave the model
+    assert rc.apply_patch(docs, {"contract_end_date": "2026-06-05", "end_date_anchor": "signing_date", "duration_months": 5}, anchors).contract.end_date == phrase
+    # the stated working does not produce the stated date
+    assert rc.apply_patch(docs, {"contract_end_date": "2026-06-06", "end_date_anchor": "commencement_date", "duration_months": 5}, anchors).contract.end_date == phrase
+    assert docs.contract.end_date_derived is None
 
 
 def test_vote_majority_beats_a_single_digit_slip_and_a_missed_document():
@@ -160,7 +181,7 @@ def test_reads_agree_when_only_wording_or_date_format_differs():
     x = gv.validate_read({"coc": {"coc_no": "C"}, "anchors": {"site_handover_date": "2026-05-10"}})
     y = gv.validate_read({"coc": {"coc_no": "C"}, "anchors": {"commencement_date": "2026-05-10", "site_handover_date": "2026-05-10"}})
     assert gv._same(x["docs"], y["docs"])
-    assert gv.vote([x, y])["anchors"] == {"site_handover_date": "2026-05-10", "commencement_date": "2026-05-10"}
+    assert {k: v["date"] for k, v in gv.vote([x, y])["anchors"].items()} == {"site_handover_date": "2026-05-10", "commencement_date": "2026-05-10"}
 
 
 def test_key_fields_override_header_values_but_never_invent_a_document():

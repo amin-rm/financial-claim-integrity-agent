@@ -93,7 +93,8 @@ OUTPUT — return ONLY this JSON (no markdown fences, no commentary):
   "boq": [{"item_code": "", "description_ar": "", "description_en": "", "unit": "", "unit_price": 0.0, "quantity": 0.0, "page": 0}],
   "contract": {
     "contract_no": "", "start_date": "YYYY-MM-DD if derivable, else as printed",
-    "end_date": "YYYY-MM-DD if derivable, else as printed",
+    "end_date": "YYYY-MM-DD when a calendar end date is PRINTED, else \"\"",
+    "term": {"text_ar": "", "months": 0, "days": 0, "runs_from": "commencement|site_handover|signing|", "ref": "", "page": 0} | null,
     "value_base": 0.0, "value_with_vat": 0.0, "page": 0,
     "penalty_terms": [{
       "kind": "delay", "rate_percent": 0.0, "per": "day|week|",
@@ -111,7 +112,8 @@ OUTPUT — return ONLY this JSON (no markdown fences, no commentary):
     "receipt_no": "", "receipt_date": "", "page": 0,
     "lines": [{"item_code": "", "description_ar": "", "quantity": 0.0, "page": 0}]
   } | null,
-  "anchors": {"commencement_date": "", "site_handover_date": "", "signing_date": ""}
+  "anchors": {"commencement_date": "", "site_handover_date": "", "signing_date": "",
+              "pages": {"commencement_date": 0, "site_handover_date": 0, "signing_date": 0}}
 }
 
 RULES
@@ -130,19 +132,28 @@ RULES
   when printed as such; a contract that prints one figure labelled شامل
   الضريبة has value_with_vat, not value_base. null when no contract/PO is
   present in these pages.
-- end_date from a DURATION: when the contract states a duration instead of an
-  end date (مدة العقد خمسة أشهر من تاريخ محضر بدء المشروع, "12 months from
-  signing"), derive end_date = anchor date + duration (YYYY-MM-DD) ONLY when
-  the duration's OWN anchor event is explicitly dated IN THESE PAGES (a
-  duration from محضر بدء المشروع / تسليم الموقع needs that commencement /
-  handover date; "from signing" needs the signing date). NEVER anchor a
-  duration to the contract's issue/offer/print/version dates or any other
-  incidental date — a wrongly derived end date fabricates delay downstream.
-  Otherwise leave end_date as the printed duration phrase, verbatim.
+- end_date is ONLY a calendar date PRINTED as the contract's end / delivery
+  deadline. NEVER compute it: when the contract states its term as a
+  DURATION instead (مدة العقد [18] شهر ميلادي من تاريخ إشعار البدء, خمسة
+  أشهر من تاريخ محضر بدء المشروع, "12 months from signing"), leave end_date
+  "" and fill "term" — the system adds the duration to the dated event
+  itself, so the reviewer can trace the result to this clause.
+- "term" = the contract's DURATION clause, when it states the term as a
+  period: text_ar = the sentence verbatim as printed (it anchors the
+  evidence viewer); months / days = the period as numbers (a bracketed or
+  spelled-out count both count: [18] شهر = 18, خمسة أشهر = 5; 0 when not in
+  that unit); runs_from = the event the period runs from — "commencement"
+  for إشعار / محضر بدء الأعمال / المشروع, "site_handover" for تسليم الموقع,
+  "signing" for توقيع العقد, "" when not stated; ref = the clause number as
+  printed; page = the page carrying the clause. null when the contract
+  prints no duration clause.
 - "anchors": dated events printed in THESE pages that a duration might run
   from — the work-commencement / site-handover date (محضر بدء المشروع, تسليم
   الموقع) and the signing date. YYYY-MM-DD if derivable, else as printed; ""
-  when not printed. Report them even when you could not derive end_date.
+  when not printed; "pages" = the page each one is printed on (0 when not
+  printed). NEVER report the contract's issue / offer / print / version
+  dates as anchors — a wrongly anchored duration fabricates delay
+  downstream.
 - "penalty_terms" = the contract's PENALTY CLAUSES (الغرامات / غرامات
   التأخير / liquidated damages), NOT penalties imposed on the vendor. Per
   clause: kind "delay" for late-execution penalties, else "other";
@@ -861,6 +872,60 @@ def _fix_change_orders(rows: Any) -> list[Any]:
     return out
 
 
+def _int(v: Any) -> int:
+    try:
+        return int(float(v or 0))
+    except (TypeError, ValueError):
+        return 0
+
+
+_TERM_EVENTS = ("commencement", "site_handover", "signing")
+
+
+def _fix_term(contract: Any) -> None:
+    """The contract's duration clause: counts as ints, the anchoring event
+    one of the known names, an empty clause dropped."""
+    if not isinstance(contract, dict):
+        return
+    t = contract.get("term")
+    if not isinstance(t, dict):
+        contract["term"] = None
+        return
+    for k in ("months", "days"):
+        t[k] = max(_int(t.get(k)), 0)
+    t["runs_from"] = str(t.get("runs_from") or "").strip().lower()
+    if t["runs_from"] not in _TERM_EVENTS:
+        t["runs_from"] = ""
+    if not (t["months"] or t["days"] or str(t.get("text_ar") or "").strip()):
+        contract["term"] = None
+
+
+def anchor_dicts(raw: Any) -> dict[str, dict[str, Any]]:
+    """The anchors block as {key: {date, page, source_file, document}}: the
+    prompt's flat dates plus its "pages" map, an older cache's bare strings,
+    or an already-shaped read — only DATED anchors survive. The page and
+    file are what lets the evidence viewer open the minutes the derived end
+    date runs from."""
+    if not isinstance(raw, dict):
+        return {}
+    pages = raw.get("pages") if isinstance(raw.get("pages"), dict) else {}
+    out: dict[str, dict[str, Any]] = {}
+    for k in _ANCHOR_KEYS:
+        v = raw.get(k)
+        if isinstance(v, dict):
+            entry = {
+                "date": str(v.get("date") or "").strip(),
+                "page": _int(v.get("page")),
+                "source_file": str(v.get("source_file") or ""),
+                "document": str(v.get("document") or ""),
+            }
+        else:
+            entry = {"date": str(v or "").strip(), "page": _int(pages.get(k)), "source_file": "", "document": ""}
+        if entry["date"]:
+            out[k] = entry
+    return out
+
+
 def validate_read(data: dict[str, Any], *, page_offset: int = 0) -> dict[str, Any]:
     """Model JSON → {docs: ClaimDocuments-dict, anchors: dict}. Raises on
     schema mismatch (the caller retries the call with the error)."""
@@ -871,9 +936,16 @@ def validate_read(data: dict[str, Any], *, page_offset: int = 0) -> dict[str, An
     data["boq"] = _real_boq_rows(data.get("boq"))
     _fix_penalty_per(data.get("contract"))
     _fix_contract_value(data.get("contract"))
+    _fix_term(data.get("contract"))
+    if isinstance(data.get("contract"), dict):
+        data["contract"]["end_date_derived"] = None  # computed by the pipeline, never read
     data["change_orders"] = _fix_change_orders(data.get("change_orders"))
     docs = ClaimDocuments.model_validate(data)
-    anchors = {k: str(anchors_raw.get(k) or "").strip() for k in _ANCHOR_KEYS} if isinstance(anchors_raw, dict) else {}
+    anchors = anchor_dicts(anchors_raw)
+    # The "pages" map is chunk-relative like every other page the model emits.
+    for entry in anchors.values():
+        if entry["page"] > 0 and page_offset:
+            entry["page"] += page_offset
     return {"docs": docs.model_dump(), "anchors": anchors}
 
 
@@ -992,12 +1064,11 @@ def merge_reads(reads: list[dict[str, Any]]) -> dict[str, Any]:
     priority): first non-null header wins, empties fill from later reads,
     line lists concatenate, BoQ codes resolve to one row each."""
     docs: dict[str, Any] | None = None
-    anchors: dict[str, str] = {}
+    anchors: dict[str, dict[str, Any]] = {}
     for r in reads:
         docs = _merge_obj(docs, r["docs"])
-        for k, v in (r.get("anchors") or {}).items():
-            if v and not anchors.get(k):
-                anchors[k] = v
+        for k, v in anchor_dicts(r.get("anchors")).items():
+            anchors.setdefault(k, v)
     docs = docs or ClaimDocuments().model_dump()
     docs["boq"] = dedupe_boq_codes(docs.get("boq") or [])
     docs["change_orders"] = dedupe_change_orders(docs.get("change_orders") or [])
@@ -1048,7 +1119,7 @@ _DIGIT_RUN = re.compile(r"\d+")
 # Free-text fields: wording (and the digits inside a description like
 # "120*120", or a clause ref read RTL as ٣.٣.١ / ١.٣.٣) legitimately varies
 # between two correct reads. Never part of the agreement signature.
-_TEXT_KEYS = {"description_ar", "description_en", "text_ar", "basis", "seller_name_ar", "ref", "kind", "per", "unit", "source_file", "claim_type", "subject_ar", "direction"}
+_TEXT_KEYS = {"description_ar", "description_en", "text_ar", "basis", "seller_name_ar", "ref", "kind", "per", "unit", "source_file", "claim_type", "subject_ar", "direction", "runs_from"}
 
 
 def _sig(obj: Any) -> Any:
@@ -1126,11 +1197,10 @@ def vote(reads: list[dict[str, Any]]) -> dict[str, Any]:
     docs = _vote_value([r["docs"] for r in reads]) or ClaimDocuments().model_dump()
     # Anchors are soft hints for the reconcile step: a pass that noticed a
     # dated event fills in for one that did not; no vote, no tie-break.
-    anchors: dict[str, str] = {}
+    anchors: dict[str, dict[str, Any]] = {}
     for r in reads:
-        for k, v in (r.get("anchors") or {}).items():
-            if v and not anchors.get(k):
-                anchors[k] = v
+        for k, v in anchor_dicts(r.get("anchors")).items():
+            anchors.setdefault(k, v)
     return {"docs": docs, "anchors": anchors}
 
 
@@ -1243,11 +1313,13 @@ def readable_by_vision(path: Path) -> bool:
     return path.suffix.lower() in _RASTER_EXTS or path.suffix.lower() == ".pdf"
 
 
-def stamp_source(docs: dict[str, Any], file_name: str) -> dict[str, Any]:
+def stamp_source(docs: dict[str, Any], file_name: str, doc_type: str = "") -> dict[str, Any]:
     """Name the file every document header, line and clause was read from.
     A claim may carry the contract, the BoQ and appendices as SEPARATE files
     that the extractor fuses into one ClaimDocuments; the evidence viewer
-    needs the file (and the page) to open the right one."""
+    needs the file (and the page) to open the right one. Accepts a documents
+    dict or a whole {docs, anchors} read; a read's anchors are also named
+    with the file and the document type they were printed in."""
 
     def walk(o: Any) -> None:
         if isinstance(o, dict):
@@ -1264,6 +1336,11 @@ def stamp_source(docs: dict[str, Any], file_name: str) -> dict[str, Any]:
         if isinstance(sec, dict) and not sec.get("source_file"):
             sec["source_file"] = file_name
     walk(docs)
+    anchors = docs.get("anchors")
+    if isinstance(anchors, dict):
+        for entry in anchors.values():
+            if isinstance(entry, dict) and not entry.get("document"):
+                entry["document"] = doc_type
     return docs
 
 
@@ -1289,7 +1366,7 @@ def read_file(path: Path, doc_type: str, *, max_pages: int | None = None, client
     cache = _file_cache_key(path, path.read_bytes(), max_pages=max_pages)
     cached = _load_cache(cache)
     if cached is not None:
-        return stamp_source(cached, path.name)
+        return stamp_source(cached, path.name, doc_type)
     s = get_settings()
     units = build_units(path, doc_type, chunk_pages=s.gpt_vision_chunk_pages, max_pages=max_pages)
     reads = _read_units(units, client or make_client())
@@ -1297,7 +1374,7 @@ def read_file(path: Path, doc_type: str, *, max_pages: int | None = None, client
         raise RuntimeError(f"GPT reader: {path.name} could not be read completely")
     merged = merge_reads([r for r in reads if r])
     _store_cache(cache, merged)
-    return stamp_source(merged, path.name)
+    return stamp_source(merged, path.name, doc_type)
 
 
 def read_files(files: list[tuple[Path, str]]) -> list[dict[str, Any] | None]:
@@ -1321,7 +1398,7 @@ def read_files(files: list[tuple[Path, str]]) -> list[dict[str, Any] | None]:
             continue
         cached = _load_cache(_file_cache_key(path, path.read_bytes(), max_pages=None))
         if cached is not None:
-            results[i] = stamp_source(cached, path.name)
+            results[i] = stamp_source(cached, path.name, doc_type)
             continue
         try:
             pending.append((i, path, build_units(path, doc_type, chunk_pages=s.gpt_vision_chunk_pages)))
@@ -1340,7 +1417,7 @@ def read_files(files: list[tuple[Path, str]]) -> list[dict[str, Any] | None]:
             continue  # a missing chunk would silently drop lines — treat the file as unread
         merged = merge_reads([r for r in file_reads if r])
         _store_cache(_file_cache_key(path, path.read_bytes(), max_pages=None), merged)
-        results[i] = stamp_source(merged, path.name)
+        results[i] = stamp_source(merged, path.name, units[0].doc_type)
     return results
 
 

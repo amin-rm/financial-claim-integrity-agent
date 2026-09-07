@@ -156,6 +156,39 @@ def test_weekly_rate_computes_expected_and_flags_shortfall():
     assert _gate(claim, "final_check")["final.penalties_vs_contract"].severity is Severity.ok
 
 
+def test_clause_without_a_rate_is_named_as_such_and_the_pass_says_what_was_checked():
+    """SDB template clause (VRM-900004): a delay penalty whose rate is
+    deferred to the tender conditions, total capped at 20%. Never "0%": the
+    card names the gap, shows the ceiling amount the record was measured
+    against, the two dates behind the delay, and a pass that admits the
+    amount itself was not verified."""
+    claim = _late_goods_claim([Penalty(reason_ar="التأخير في تنفيذ أحد مخرجات المشروع", amount=5000.0)])
+    claim.documents.contract = ContractDoc(
+        contract_no="RFQ24/117",
+        penalty_terms=[PenaltyTerm(kind="delay", cap_percent=20.0, text_ar="لا يتجاوز إجمالي الغرامة 20%", ref="4.1", page=27)],
+    )
+    finding = _gate(claim, "final_check")["final.penalties_vs_contract"]
+    assert finding.severity is Severity.ok
+    assert finding.evidence["contract_penalty"] == {"rate": "not_stated", "cap_percent": 20.0, "clause_ref": "4.1"}  # no per / basis rows
+    assert finding.evidence["contract_end"] == "2026-02-20" and finding.evidence["completion_date"] == "2026-03-03"
+    assert finding.evidence["cap_basis_amount"] == round(claim.contract_value, 2)
+    assert finding.evidence["cap_amount"] == round(0.2 * claim.contract_value, 2)
+    assert "expected_penalty" not in finding.evidence
+    assert finding.detail_en.startswith("A penalty of 5,000.00 is recorded for the 11 day(s) of delay within the ceiling of 20% of the contract value")
+    assert "cannot be verified against the contract" in finding.detail_en
+    assert "penalty 0%" not in finding.detail_en and "غرامة تأخير 0" not in finding.detail_ar
+    assert "غير محددة في البند" in finding.detail_ar
+    # no contract value at all: the ceiling cannot be valued, and the card says so instead of silently skipping it
+    claim.contract_value = 0.0
+    finding = _gate(claim, "final_check")["final.penalties_vs_contract"]
+    assert finding.severity is Severity.ok and "cap_amount" not in finding.evidence
+    assert "cannot be valued without a contract value" in finding.detail_en
+    # the same clause with no penalty recorded still fails, naming the clause honestly
+    claim.documents.penalties = []
+    finding = _gate(claim, "final_check")["final.penalties_vs_contract"]
+    assert finding.severity is Severity.fail and "a rate the clause does not state" in finding.detail_en
+
+
 def test_on_time_with_terms_passes_and_shows_terms():
     claim = _claim()
     claim.contract_kind = ContractKind.works

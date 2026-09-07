@@ -18,6 +18,7 @@ from app.domain.models import (
     BoqLine,
     ChangeOrderDoc,
     Claim,
+    ClaimDocuments,
     ClaimType,
     ContractDoc,
     ContractKind,
@@ -340,6 +341,41 @@ def extract_boq(contract_boq: list[UploadFile] = File(...)) -> ContractExtract |
     return ContractExtract(boq=docs.boq, contract=docs.contract) if docs else None
 
 
+class EndDateRequest(BaseModel):
+    """Step 2: the contract as read, plus the commencement minutes the
+    reviewer filed with it (identified by /extract/attachments)."""
+
+    contract: ContractDoc
+    commencement_date: str = ""
+    file_name: str = ""
+    page: int = 0
+    document: str = "work commencement"
+
+
+@router.post("/extract/end_date", response_model=ContractDoc)
+def extract_end_date(req: EndDateRequest) -> ContractDoc:
+    """The contract end date from its term clause and the commencement
+    minutes — Python arithmetic with the derivation attached, so the step-2
+    suggestion says where the date came from. The minutes are the primary
+    record of when the term started: they replace a date the contract read
+    derived from its own pages. A contract without a term clause, or no
+    minutes date, comes back unchanged."""
+    from app.services.extraction.reconcile import derive_end_date
+
+    contract = req.contract.model_copy(deep=True)
+    if not req.commencement_date or contract.term is None:
+        return contract
+    trial = contract.model_copy(deep=True)
+    if trial.end_date_derived is not None:
+        trial.end_date, trial.end_date_derived = "", None
+    anchors = {
+        "commencement_date": {
+            "date": req.commencement_date, "page": req.page, "source_file": req.file_name, "document": req.document,
+        }
+    }
+    return trial if derive_end_date(ClaimDocuments(contract=trial), anchors) else contract
+
+
 class ChangeOrderExtract(BaseModel):
     """What the step-2 change-order read yields. An empty list with a
     ``looks_like`` names what the pages held instead (invoice | contract |
@@ -388,11 +424,18 @@ def _read_many(uploads: list[UploadFile], doc_type: str):
     try:
         if engine == "gpt":
             from app.services.extraction.gpt_vision import merge_reads, read_files, to_documents
+            from app.services.extraction.reconcile import derive_end_date
 
             reads = [r for r in read_files([(p, doc_type) for p in paths]) if r]
             if not reads:
                 raise HTTPException(status_code=422, detail="Read failed: none of the files could be read")
-            return to_documents(merge_reads(reads))
+            merged = merge_reads(reads)
+            docs = to_documents(merged)
+            # A contract that prints its own commencement / handover date
+            # gets its end date computed here too — with the derivation
+            # attached, so the step-2 suggestion says where it came from.
+            derive_end_date(docs, merged.get("anchors") or {})
+            return docs
         from app.services.extraction.cu_client import analyze_layout
         from app.services.extraction.structuring import structure_documents
 

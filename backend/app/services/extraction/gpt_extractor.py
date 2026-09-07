@@ -31,6 +31,27 @@ PROJECT_ROOT = Path(__file__).resolve().parents[4]
 # restates the contract value comes after the contract itself).
 _PRIORITY = {"invoice": 0, "contract_boq": 1, "change_order": 2, "coc": 3, "delivery_note": 4, "other": 5}
 
+# The commencement minutes (محضر بدء الأعمال) are filed as a pre-finance
+# attachment and identified at upload time, outside the claim read. They ARE
+# the event a "from the commencement notice" term runs from — the primary
+# record, ahead of the COC's restatement of the same date.
+_ATTACHMENT_ANCHORS = {"work commencement": "commencement_date"}
+
+
+def attachment_anchors(claim: Claim, anchors: dict) -> dict:
+    """The reads' anchors, with the dated attachments added first."""
+    out: dict = {}
+    for a in claim.documents.detected_attachments:
+        key = _ATTACHMENT_ANCHORS.get(a.doc_key)
+        if not key or key in out:
+            continue
+        d = str(a.fields.get("commencement_date") or a.fields.get("issue_date") or "").strip()
+        if d:
+            out[key] = {"date": d, "page": a.page, "source_file": a.file_name, "document": a.doc_key}
+    for k, v in anchors.items():
+        out.setdefault(k, v)
+    return out
+
 
 class GptVisionExtractor:
     def extract(self, claim: Claim) -> ClaimDocuments:
@@ -58,7 +79,7 @@ class GptVisionExtractor:
 
         merged = merge_reads(ok)
         extracted = to_documents(merged)
-        extracted = reconcile(extracted, merged.get("anchors") or {})
+        extracted = reconcile(extracted, attachment_anchors(claim, merged.get("anchors") or {}))
 
         inject_qr(extracted, [p for m, p in files if m.doc_type == "invoice" and p.suffix.lower() == ".pdf"])
         return merge_erp(extracted, claim)

@@ -37,13 +37,40 @@ ATTACHMENT_TYPES: dict[str, tuple[str, str, list[str]]] = {
     "contract": ("Contract", "العقد", ["contract", "عقد"]),
     "boq": ("Bill of Quantities", "جدول الكميات", ["boq", "quantities", "كميات"]),
     "award letter": ("Award letter", "خطاب الترسية", ["award", "ترسية", "trseya"]),
-    "work commencement": ("Work commencement minutes", "محضر البدء بالأعمال", ["commencement", "بدء", "مباشرة"]),
+    "work commencement": ("Work commencement minutes", "محضر بدء الأعمال", ["commencement", "بدء", "مباشرة"]),
     "commercial registration": ("Commercial registration", "السجل التجاري", ["commercial", "سجل", "registration"]),
     "zakat certificate": ("Zakat certificate", "شهادة الزكاة", ["zakat", "زكاة", "زكاه"]),
     "gosi certificate": ("GOSI certificate", "شهادة التأمينات الاجتماعية", ["gosi", "تأمينات", "insurance"]),
 }
 
-FIELD_KEYS = ["vendor_name_ar", "cr_number", "unified_number", "vat_number", "reference_no", "issue_date", "expiry_date"]
+FIELD_KEYS = [
+    "vendor_name_ar", "cr_number", "unified_number", "vat_number", "reference_no", "issue_date", "expiry_date",
+    # the contract-package documents (award letter, commencement minutes)
+    # describe the contract: which one, for how much, for how long, from when
+    "contract_no", "award_letter_no", "commencement_date", "contract_value_with_vat", "term_months",
+]
+
+# The fields JSON both prompts ask for — identity fields on every document,
+# contract fields on the two contract-package documents.
+_FIELDS_JSON = """{
+  "vendor_name_ar": "", "cr_number": "", "unified_number": "", "vat_number": "",
+  "reference_no": "", "issue_date": "", "expiry_date": "",
+  "contract_no": "", "award_letter_no": "", "commencement_date": "", "contract_value_with_vat": "", "term_months": ""}"""
+
+_CONTRACT_PACKAGE_RULES = """\
+- award letter (خطاب الترسية): reference_no = its outgoing number (صادر);
+  issue_date = the letter's date; contract_no = the tender / contract number
+  it awards (رقم المنافسة, e.g. RFQ24/117); contract_value_with_vat = the
+  awarded amount as printed (digits only, e.g. 8050000.00) when the letter
+  says it includes VAT (شامل ضريبة القيمة المضافة), else ""; term_months =
+  the execution period in months when the letter states one (مدة تنفيذ
+  المشروع (18) شهر = "18").
+- work commencement (محضر بدء الأعمال): commencement_date = the day the
+  works are declared to have STARTED (تم البدء بالأعمال يوم ... الموافق
+  2025/1/1) — the date the contract's term runs from; issue_date = the
+  minutes' signing date; award_letter_no = رقم بيان / رقم خطاب الترسية it
+  cites; contract_no = the project / contract number (رقم المشروع, RFQ...);
+  contract_value_with_vat = المبلغ as printed when marked شامل الضريبة."""
 
 _AR_DIGITS = str.maketrans("٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹", "01234567890123456789")
 
@@ -153,9 +180,7 @@ or "other" if none applies.
 {_GUIDANCE}
 
 OUTPUT — return ONLY this JSON (no fences, no commentary), input-file order:
-[{{"file_name": "", "doc_key": "", "fields": {{
-  "vendor_name_ar": "", "cr_number": "", "unified_number": "", "vat_number": "",
-  "reference_no": "", "issue_date": "", "expiry_date": ""}}}}]
+[{{"file_name": "", "doc_key": "", "fields": {_FIELDS_JSON}}}]
 
 RULES
 - A file that bundles SEVERAL certificates (zakat + CR + GOSI + ...) appears
@@ -163,6 +188,7 @@ RULES
 - fields: only what THAT document PRINTS; use "" for anything absent.
 - reference_no = the document's own number (award letter no., certificate
   no., minutes no. ...). Dates as printed (YYYY-MM-DD if derivable).
+{_CONTRACT_PACKAGE_RULES}
 - Every input file must appear at least once; a file matching nothing
   appears once with doc_key "other".
 """
@@ -240,9 +266,7 @@ or "other" if none applies.
 {_GUIDANCE}
 
 OUTPUT — return ONLY this JSON (no fences, no commentary):
-{{"documents": [{{"doc_key": "", "page": 1, "fields": {{
-  "vendor_name_ar": "", "cr_number": "", "unified_number": "", "vat_number": "",
-  "reference_no": "", "issue_date": "", "expiry_date": ""}}}}]}}
+{{"documents": [{{"doc_key": "", "page": 1, "fields": {_FIELDS_JSON}}}]}}
 
 RULES
 - ONE entry PER DOCUMENT found: a bundle scan (zakat + CR + GOSI + ...) gets
@@ -254,6 +278,7 @@ RULES
 - fields: only what THAT document PRINTS; use "" for anything absent.
 - reference_no = the document's own number (award letter no., certificate
   no., minutes no. ...). Dates as printed (YYYY-MM-DD if derivable).
+{_CONTRACT_PACKAGE_RULES}
 - page = the 1-based page (within the pages given) where that document's
   identity fields / title are printed.
 """

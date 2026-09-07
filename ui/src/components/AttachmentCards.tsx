@@ -19,7 +19,7 @@ export const REQUIRED_ATTACHMENTS: { key: string; en: string; ar: string }[] = [
   { key: "contract", en: "Contract", ar: "العقد" },
   { key: "boq", en: "Bill of Quantities", ar: "جدول الكميات" },
   { key: "award letter", en: "Award letter", ar: "خطاب الترسية" },
-  { key: "work commencement", en: "Work commencement minutes", ar: "محضر البدء بالأعمال" },
+  { key: "work commencement", en: "Work commencement minutes", ar: "محضر بدء الأعمال" },
   { key: "commercial registration", en: "Commercial registration", ar: "السجل التجاري" },
   { key: "zakat certificate", en: "Zakat certificate", ar: "شهادة الزكاة" },
   { key: "gosi certificate", en: "GOSI certificate", ar: "شهادة التأمينات الاجتماعية" },

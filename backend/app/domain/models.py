@@ -230,15 +230,49 @@ class PenaltyTerm(BaseModel):
     source_file: str = ""  # staged file name the value was read from (a claim may hold several contract/BoQ files)
 
 
+class ContractTerm(BaseModel):
+    """The contract's DURATION clause as printed (مدة العقد: [18] شهر ميلادي
+    من تاريخ إشعار البدء) — the term the end date is computed from when the
+    contract prints no calendar end date. ``text_ar`` keeps the verbatim
+    fragment so the evidence viewer can land on the clause."""
+
+    text_ar: str = ""
+    months: int = 0
+    days: int = 0
+    runs_from: str = ""  # commencement | site_handover | signing | "" (not stated)
+    ref: str = ""  # article / clause number as printed
+    page: int = 0
+    source_file: str = ""
+
+
+class EndDateDerivation(BaseModel):
+    """How a contract end date that is NOT printed was computed: the term
+    clause (``ContractDoc.term``) added to a dated anchor event read from a
+    document in the claim. Absent when the end date was read off a page. The
+    rules cite it in evidence so the reviewer can trace a date no document
+    prints to the clause and the minutes it comes from."""
+
+    anchor: str = ""  # commencement_date | site_handover_date | signing_date
+    anchor_date: str = ""  # ISO
+    anchor_document: str = ""  # doc key / type of the file the anchor was read from (coc, contract, work commencement)
+    anchor_file: str = ""
+    anchor_page: int = 0
+    months: int = 0
+    days: int = 0
+    by: str = "term"  # term = anchor + ContractDoc.term; model = the reconcile model's stated basis, verified
+
+
 class ContractDoc(BaseModel):
     """Contract header as extracted from the contract / PO document."""
 
     contract_no: str = ""
     start_date: str = ""
-    end_date: str = ""  # contractual completion / delivery date
+    end_date: str = ""  # contractual completion / delivery date (printed, or derived — see end_date_derived)
     value_base: float = 0.0  # contract value EXCLUDING VAT
     value_with_vat: float = 0.0  # as printed INCLUDING VAT, when the contract prints it; 0 = not printed
     penalty_terms: list[PenaltyTerm] = Field(default_factory=list)
+    term: ContractTerm | None = None  # the duration clause, when the contract states its term as a period
+    end_date_derived: EndDateDerivation | None = None  # set when end_date was computed, never when printed
     page: int = 0  # 1-based page carrying the contract header (number, dates, value); 0 = unknown
     source_file: str = ""  # staged file name the value was read from (a claim may hold several contract/BoQ files)
 

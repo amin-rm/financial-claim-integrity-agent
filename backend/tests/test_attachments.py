@@ -118,6 +118,25 @@ def test_scan_witness_uses_page_ocr_and_stops_once_placed(monkeypatch):
     assert calls == []
 
 
+def test_contract_package_fields_survive_the_read():
+    """The award letter and the commencement minutes describe the contract:
+    those fields are kept as printed (no identifier-shape filtering applies
+    to them), alongside the identity fields."""
+    raw = {"documents": [
+        {"doc_key": "work commencement", "page": 1, "fields": {
+            "vendor_name_ar": "شركة المثال للخدمات", "reference_no": "", "issue_date": "2025-01-01",
+            "commencement_date": "2025-01-01", "award_letter_no": "2410557", "contract_no": "P RFQ24/117",
+            "contract_value_with_vat": "8050000.00", "term_months": "", "cr_number": "12333",  # a postal code, not a CR
+        }},
+    ]}
+    (d,) = entries_from_raw(raw, "minutes.pdf")
+    assert d.doc_key == "work commencement" and d.page == 1
+    assert d.fields == {
+        "vendor_name_ar": "شركة المثال للخدمات", "issue_date": "2025-01-01", "commencement_date": "2025-01-01",
+        "award_letter_no": "2410557", "contract_no": "P RFQ24/117", "contract_value_with_vat": "8050000.00",
+    }
+
+
 def test_nothing_recognized_parses_to_empty():
     assert entries_from_raw({"documents": [{"doc_key": "other", "page": 1}]}, "x.pdf") == []
     assert entries_from_raw({"doc_key": "other"}, "x.pdf") == []

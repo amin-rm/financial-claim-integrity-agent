@@ -25,7 +25,9 @@ const REF_AR: [RegExp, string][] = [
   [/\bphase-2 security features, integration waves\b/g, "خصائص أمان المرحلة الثانية، موجات الربط"],
   [/\bclient-reported contradiction case\b/g, "حالة التناقض المبلغ عنها من البنك"],
   [/\bduration \/ delivery date; GTPL delay penalties\b/g, "المدة / تاريخ التسليم؛ غرامات التأخير في نظام المنافسات"],
-  [/\bpenalty clauses \(delay rate \/ ceiling\)\b/g, "بنود الغرامات (نسبة التأخير / الحد الأقصى)"],
+  // no trailing \b: ")" then end-of-string is not a word boundary, so the
+  // English survived in the Arabic UI (VRM-900004 card, 2026-09-07)
+  [/\bpenalty clauses \(delay rate \/ ceiling\)/g, "بنود الغرامات (نسبة التأخير / الحد الأقصى)"],
   [/change order \(أمر التغيير\) — contract \/ PO reference/g, "أمر التغيير — مرجع العقد / أمر الشراء"],
   [/change orders within \+10% \/ −20% of the contract value/g, "أوامر التغيير ضمن +10٪ / −20٪ من قيمة العقد"],
   [/\bCOC fields — /g, "حقول محضر الإنجاز — "],
@@ -85,7 +87,7 @@ function targetDocType(gate: string, path: string[]): string | null {
   const p = path.join(".").toLowerCase()
   // Values typed into the claim form / ERP data / computed by the check —
   // nothing to open. Checked FIRST so computed figures never get a button.
-  if (/(^|\.)(claim|expected|actual|missing|problems|issues|notes|cumulative|remaining|difference|payment_no|penalties|receipt|received|certified|cap_amount|delay_days)/.test(p))
+  if (/(^|\.)(claim|expected|actual|missing|problems|issues|notes|cumulative|remaining|difference|payment_no|penalties|receipt|received|certified|cap_amount|cap_basis_amount|delay_days)/.test(p))
     return null
   // The amended contract figures and the change-order sums are computed
   // from the orders (their own rows carry the locate buttons).
@@ -94,8 +96,10 @@ function targetDocType(gate: string, path: string[]): string | null {
   // The COC's printed change-order fields; the change orders themselves.
   if (/(^|\.)(coc_change|coc_final)/.test(p)) return "coc"
   if (/(^|\.)(change_order|co_|amended_end)/.test(p)) return "change_order"
-  // The contract's penalty clauses — read from the contract document.
-  if (p.includes("contract_penalty")) return "contract_boq"
+  // The contract's penalty clauses, and its header values (number, value,
+  // term) when a check compares other documents against it — read from the
+  // contract document.
+  if (p.includes("contract_penalty") || /^contract\./.test(p)) return "contract_boq"
   if (p.includes("contract_value") || p.includes("contract_end") || p.includes("boq")) return "contract_boq"
   if (p.includes("billed") || p.includes("invoice") || p.includes("qr")) return "invoice"
   if (p.includes("coc")) return "coc"
@@ -132,7 +136,9 @@ const EVIDENCE_LABELS: Record<string, { en: string; ar: string }> = {
   issue: { en: "Issue", ar: "المخالفة" },
   payment_no: { en: "Payment no.", ar: "رقم الدفعة" },
   coc: { en: "COC amount", ar: "مبلغ محضر الإنجاز" },
-  penalties_total: { en: "Penalties total", ar: "إجمالي الغرامات" },
+  penalties_total: { en: "Recorded penalties (entered by the reviewer)", ar: "الغرامات المسجلة (إدخال المراجع)" },
+  rate: { en: "Delay penalty rate", ar: "نسبة غرامة التأخير" },
+  cap_basis_amount: { en: "Contract value the ceiling applies to", ar: "قيمة العقد التي يُحتسب منها الحد الأقصى" },
   coc_has_delay: { en: "COC: delay declared?", ar: "المحضر: تأخير؟" },
   coc_has_stoppage: { en: "COC: stoppage declared?", ar: "المحضر: إيقاف؟" },
   coc_has_observations: { en: "COC: observations declared?", ar: "المحضر: ملاحظات؟" },
@@ -203,6 +209,23 @@ const EVIDENCE_LABELS: Record<string, { en: string; ar: string }> = {
   coc_final_contract_value: { en: "COC: final contract value (قيمة العقد النهائية)", ar: "المحضر: قيمة العقد النهائية" },
   expected_final_contract_value_with_vat: { en: "Expected final contract value (incl. VAT)", ar: "قيمة العقد النهائية المتوقعة (شامل الضريبة)" },
   change_value_basis: { en: "COC change value matched on", ar: "أساس مطابقة قيمة طلب التغيير" },
+  // a contract end date no document prints: the term clause + the dated event it runs from
+  contract_end_basis: { en: "Contract end date computed from", ar: "تاريخ نهاية العقد محسوب من" },
+  term_months: { en: "Term (months)", ar: "المدة (أشهر)" },
+  term_days: { en: "Term (days)", ar: "المدة (أيام)" },
+  runs_from: { en: "Runs from", ar: "تبدأ من" },
+  clause_text: { en: "Clause text", ar: "نص البند" },
+  anchor_event: { en: "Dated event", ar: "الواقعة المؤرخة" },
+  anchor_date: { en: "Event date", ar: "تاريخ الواقعة" },
+  coc_delay_days: { en: "COC: delay days declared", ar: "المحضر: أيام التأخير المصرّح بها" },
+  // the contract package (award letter, commencement minutes) vs the contract
+  contract: { en: "Contract", ar: "العقد" },
+  contract_no: { en: "Contract / tender no.", ar: "رقم العقد / المنافسة" },
+  award_letter_no: { en: "Award letter no. cited", ar: "رقم خطاب الترسية المشار إليه" },
+  commencement_date: { en: "Works started on", ar: "تاريخ بدء الأعمال" },
+  issue_date: { en: "Document date", ar: "تاريخ المستند" },
+  reference_no: { en: "Document no.", ar: "رقم المستند" },
+  coc_site_handover_date: { en: "COC: site handover / start date", ar: "المحضر: تاريخ تسليم الموقع / بداية الخدمة" },
 }
 
 /** Enum-ish evidence values rendered in words — never page text. */
@@ -212,8 +235,15 @@ const VALUE_LABELS: Record<string, { en: string; ar: string }> = {
   increase: { en: "increase", ar: "زيادة" },
   decrease: { en: "decrease", ar: "تخفيض" },
   "month-first": { en: "month/day order", ar: "ترتيب الشهر/اليوم" },
+  commencement: { en: "the commencement notice", ar: "إشعار / محضر بدء الأعمال" },
+  site_handover: { en: "the site handover", ar: "تسليم الموقع" },
+  signing: { en: "contract signing", ar: "توقيع العقد" },
+  commencement_date: { en: "commencement date", ar: "تاريخ بدء الأعمال" },
+  site_handover_date: { en: "site handover date", ar: "تاريخ تسليم الموقع" },
+  signing_date: { en: "signing date", ar: "تاريخ توقيع العقد" },
+  not_stated: { en: "not stated in the clause (per the tender conditions)", ar: "غير محددة في البند (وفق كراسة الشروط)" },
 }
-const ENUM_KEYS = new Set(["per", "kind", "basis", "direction", "applied", "already_included", "date_order"])
+const ENUM_KEYS = new Set(["per", "kind", "basis", "direction", "applied", "already_included", "date_order", "runs_from", "anchor_event", "rate"])
 
 const HIDDEN_LEAVES = /(^|\.)(bidi_normalized|has_zatca_stamp|status)$/
 
@@ -223,6 +253,23 @@ const HIDDEN_LEAVES = /(^|\.)(bidi_normalized|has_zatca_stamp|status)$/
  *  and locate the value in that very file. */
 const isDocEntry = (siblings: Record<string, unknown>): boolean => typeof siblings["file"] === "string"
 const DOC_ENTRY_META = new Set(["document", "file", "page"])
+/** Doc-entry rows that cite a CLAIM document (staged in its own slot at
+ *  step 1-3) rather than a vendor-file attachment: the contract's term
+ *  clause, the COC's site-handover date. */
+const STAGED_DOC_LABELS: Record<string, { en: string; ar: string }> = {
+  contract: { en: "Contract", ar: "العقد" },
+  contract_boq: { en: "Contract / BoQ", ar: "العقد / جدول الكميات" },
+  coc: { en: "Completion certificate (COC)", ar: "محضر الإنجاز" },
+  invoice: { en: "Invoice", ar: "الفاتورة" },
+  delivery_note: { en: "Delivery note", ar: "إيصال الاستلام" },
+}
+const STAGED_DOC_TYPES: Record<string, string[]> = {
+  contract: ["contract_boq"],
+  contract_boq: ["contract_boq"],
+  coc: ["coc"],
+  invoice: ["invoice"],
+  delivery_note: ["delivery_note"],
+}
 const docEntryKey = (entry: Record<string, unknown>): string =>
   typeof entry["document"] === "string" ? entry["document"] : "other"
 
@@ -304,16 +351,23 @@ export function FindingCard({
       return where ? `${name} — ${where}` : name
     }
     if (key === "other") return where
+    const staged = STAGED_DOC_LABELS[key]
+    if (staged) return `${pick(staged.en, staged.ar)} — ${where}`
     const label = attachmentLabel(key)
     return `${pick(label.en, label.ar)} — ${where}`
   }
 
   /** Index into the claim's files for a doc-entry row: a change order lives
-   *  in the change-order slot, a vendor-file document under its doc key. */
-  const docEntryIndex = (entry: Record<string, unknown>): number =>
-    docEntryKey(entry) === "change_order"
-      ? docIndexFor(claim, String(entry["file"] ?? "") || undefined, ["change_order"])
-      : attachmentFileIndex(claim!, String(entry["file"]), docEntryKey(entry))
+   *  in the change-order slot, a claim document (contract, COC…) in its
+   *  slot, a vendor-file document under its doc key. */
+  const docEntryIndex = (entry: Record<string, unknown>): number => {
+    const key = docEntryKey(entry)
+    const file = String(entry["file"] ?? "") || undefined
+    if (key === "change_order") return docIndexFor(claim, file, ["change_order"])
+    const slot = STAGED_DOC_TYPES[key]
+    if (slot) return docIndexFor(claim, file, slot)
+    return attachmentFileIndex(claim!, String(entry["file"]), key)
+  }
 
   /** "lines.0.billed" -> "Lines › #1 › Billed qty" (bilingual); a vendor-file
    *  row names its document in place of the index. */
@@ -393,9 +447,11 @@ export function FindingCard({
     return docType !== null && claim.source_files.some((f) => f.doc_type === docType)
   }
 
-  const display = (v: Leaf["value"]): string => {
+  const display = (v: Leaf["value"], key = ""): string => {
     if (v === null || v === "") return "—"
     if (typeof v === "boolean") return v ? t("yes", "نعم") : t("no", "لا")
+    // a percentage carries its unit — "20" alone reads as an amount
+    if (typeof v === "number" && key.endsWith("_percent")) return `${v.toLocaleString("en-US")}${t("%", "٪")}`
     if (typeof v === "number") return Number.isInteger(v) ? v.toLocaleString("en-US") : v.toLocaleString("en-US", { minimumFractionDigits: 2 })
     const word = VALUE_LABELS[String(v)]
     return word ? pick(word.en, word.ar) : String(v)
@@ -429,7 +485,7 @@ export function FindingCard({
                   {humanPath(leaf.path, leaf.siblings)}
                 </span>
                 <span className="max-w-[45%] truncate font-medium tabular-nums" dir="auto">
-                  {display(leaf.value)}
+                  {display(leaf.value, leaf.path[leaf.path.length - 1] ?? "")}
                 </span>
                 {canLocate(leaf) && (
                   <button

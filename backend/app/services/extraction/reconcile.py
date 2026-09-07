@@ -17,17 +17,19 @@ outright when there is nothing to reconcile, and cached by its input.
 
 from __future__ import annotations
 
+import calendar
 import difflib
 import hashlib
 import json
 import logging
 import re
 import unicodedata
+from datetime import date, timedelta
 from pathlib import Path
 from typing import Any
 
 from app.core.config import get_settings
-from app.domain.models import ClaimDocuments, is_deduction_line
+from app.domain.models import ClaimDocuments, EndDateDerivation, is_deduction_line
 
 logger = logging.getLogger(__name__)
 
@@ -41,7 +43,10 @@ payment claim. The values are GROUND TRUTH — never change a digit, date, name
 or description. You do exactly two things and return a PATCH.
 
 Return ONLY this JSON (no fences, no commentary):
-{"invoice_line_codes": [{"line": <0-based index into invoice_lines>, "boq_item_code": "<BoQ item_code>"}], "contract_end_date": "YYYY-MM-DD" | null}
+{"invoice_line_codes": [{"line": <0-based index into invoice_lines>, "boq_item_code": "<BoQ item_code>"}],
+ "contract_end_date": "YYYY-MM-DD" | null,
+ "end_date_anchor": "commencement_date" | "site_handover_date" | "signing_date" | null,
+ "duration_months": 0, "duration_days": 0}
 
 1. invoice_line_codes — when the invoice uses its own line numbering, or
    prints NO item numbers at all, map each invoice line (by its `line` index
@@ -62,9 +67,13 @@ Return ONLY this JSON (no fences, no commentary):
    AND the duration's OWN anchor event is explicitly dated in `anchors`: a
    duration from the commencement / site-handover minutes needs
    commencement_date or site_handover_date; "from signing" needs
-   signing_date. Then end_date = anchor + duration as YYYY-MM-DD. NEVER anchor
-   to the COC date, the contract's issue/print date or any other incidental
-   date — a wrong end date fabricates delay. Otherwise null.
+   signing_date. Then end_date = anchor + duration as YYYY-MM-DD, and state
+   your working: end_date_anchor = the anchors key you added to,
+   duration_months / duration_days = the period you read in the phrase (0
+   in the unit not used). The system re-adds them and rejects a date that
+   does not follow. NEVER anchor to the COC date, the contract's issue/print
+   date or any other incidental date — a wrong end date fabricates delay.
+   Otherwise null.
 """
 
 
@@ -257,7 +266,7 @@ def needs(docs: ClaimDocuments, anchors: dict[str, str]) -> tuple[bool, bool]:
         if not is_deduction_line(line)
     )
     end = (docs.contract.end_date if docs.contract else "") or ""
-    need_date = bool(end) and not _ISO.match(end) and any(anchors.get(k) for k in _ANCHORS)
+    need_date = bool(end) and not _ISO.match(end) and any(_anchor_date(anchors, k) for k in _ANCHORS)
     return need_codes, need_date
 
 
@@ -281,14 +290,15 @@ def _payload(docs: ClaimDocuments, anchors: dict[str, str], need_codes: bool, ne
         ]
     if need_date and docs.contract:
         out["contract"] = {"start_date": docs.contract.start_date, "end_date": docs.contract.end_date}
-        out["anchors"] = {k: v for k, v in anchors.items() if v}
+        out["anchors"] = {k: _anchor_date(anchors, k) for k in _ANCHORS if _anchor_date(anchors, k)}
     return out
 
 
-def apply_patch(docs: ClaimDocuments, patch: dict[str, Any]) -> ClaimDocuments:
+def apply_patch(docs: ClaimDocuments, patch: dict[str, Any], anchors: dict[str, Any] | None = None) -> ClaimDocuments:
     """Deterministic application: codes only remap onto codes the BoQ really
     has, each BoQ item at most once; the end date only lands on a non-ISO
-    (duration) end date."""
+    (duration) end date, and only with a verified basis (see below)."""
+    anchors = anchors or {}
     if docs.invoice:
         boq_codes = {line.item_code for line in docs.boq}
         lines = docs.invoice.lines
@@ -316,14 +326,120 @@ def apply_patch(docs: ClaimDocuments, patch: dict[str, Any]) -> ClaimDocuments:
                     used.add(target)
     end = patch.get("contract_end_date")
     if docs.contract and isinstance(end, str) and _ISO.match(end) and not _ISO.match(docs.contract.end_date or ""):
-        docs.contract.end_date = end[:10]
+        # The model's date lands only with its working attached, re-added
+        # here: the anchor it names must be one we gave it, and anchor +
+        # duration must be the date it returned. A date without a traceable
+        # basis is a date the reviewer cannot verify — and one that
+        # fabricates delay when wrong.
+        key = patch.get("end_date_anchor")
+        months, days = _count(patch.get("duration_months")), _count(patch.get("duration_days"))
+        anchor = anchors.get(key) if isinstance(key, str) else None
+        anchor_date = _parse_iso(_anchor_date(anchors, key)) if anchor else None
+        if anchor_date is None or not (months or days):
+            logger.warning("reconcile: end date %s rejected — no anchor / duration stated (anchor=%r, months=%s, days=%s)", end, key, months, days)
+        elif _add_period(anchor_date, months, days).isoformat() != end[:10]:
+            logger.warning("reconcile: end date %s rejected — %s %s + %sm %sd is %s", end, key, anchor_date, months, days, _add_period(anchor_date, months, days))
+        else:
+            docs.contract.end_date = end[:10]
+            docs.contract.end_date_derived = EndDateDerivation(
+                anchor=key,
+                anchor_date=anchor_date.isoformat(),
+                anchor_document=str(anchor.get("document") or ""),
+                anchor_file=str(anchor.get("source_file") or ""),
+                anchor_page=int(anchor.get("page") or 0),
+                months=months,
+                days=days,
+                by="model",
+            )
     return docs
 
 
-def reconcile(docs: ClaimDocuments, anchors: dict[str, str]) -> ClaimDocuments:
+def _anchor_date(anchors: dict[str, Any], key: str | None) -> str:
+    """The ISO/printed date of one anchor, whichever shape the anchors take
+    (a bare string from an older cache, or {date, page, source_file})."""
+    v = anchors.get(key or "")
+    if isinstance(v, dict):
+        return str(v.get("date") or "")
+    return str(v or "")
+
+
+def _parse_iso(value: str) -> date | None:
+    m = _ISO.match(value or "")
+    if not m:
+        return None
+    try:
+        return date.fromisoformat(value[:10])
+    except ValueError:
+        return None
+
+
+def _count(v: Any) -> int:
+    try:
+        return max(int(float(v or 0)), 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _add_period(start: date, months: int, days: int) -> date:
+    """start + months (calendar months, the day clamped to the target
+    month's length) + days. 2025-01-01 + 18 months = 2026-07-01; 2025-01-31
+    + 1 month = 2025-02-28."""
+    y, m = divmod(start.month - 1 + months, 12)
+    y += start.year
+    m += 1
+    d = min(start.day, calendar.monthrange(y, m)[1])
+    return date(y, m, d) + timedelta(days=days)
+
+
+# Which dated events a term may run from, in preference order, by the event
+# the clause names. A clause that names none runs from the works' start —
+# the commencement minutes, else the site handover — never from signing or
+# any incidental date.
+_ANCHORS_FOR: dict[str, tuple[str, ...]] = {
+    "commencement": ("commencement_date", "site_handover_date"),
+    "site_handover": ("site_handover_date", "commencement_date"),
+    "signing": ("signing_date",),
+    "": ("commencement_date", "site_handover_date"),
+}
+
+
+def derive_end_date(docs: ClaimDocuments, anchors: dict[str, Any]) -> bool:
+    """Compute the contract end date from its DURATION clause and the dated
+    event the clause runs from — deterministic arithmetic, recorded on the
+    contract (``end_date_derived``) so every rule that uses the date can
+    show the reviewer where it came from. Never touches an end date the
+    contract prints. True when a date was derived."""
+    c = docs.contract
+    if c is None or _ISO.match(c.end_date or "") or c.term is None or not (c.term.months or c.term.days):
+        return False
+    for key in _ANCHORS_FOR.get(c.term.runs_from, _ANCHORS_FOR[""]):
+        anchor = anchors.get(key)
+        anchor_date = _parse_iso(_anchor_date(anchors, key))
+        if anchor_date is None:
+            continue
+        c.end_date = _add_period(anchor_date, c.term.months, c.term.days).isoformat()
+        c.end_date_derived = EndDateDerivation(
+            anchor=key,
+            anchor_date=anchor_date.isoformat(),
+            anchor_document=str(anchor.get("document") or "") if isinstance(anchor, dict) else "",
+            anchor_file=str(anchor.get("source_file") or "") if isinstance(anchor, dict) else "",
+            anchor_page=int(anchor.get("page") or 0) if isinstance(anchor, dict) else 0,
+            months=c.term.months,
+            days=c.term.days,
+            by="term",
+        )
+        logger.info("reconcile: contract end %s = %s %s + %sm %sd (term clause %s)", c.end_date, key, anchor_date, c.term.months, c.term.days, c.term.ref or "?")
+        return True
+    return False
+
+
+def reconcile(docs: ClaimDocuments, anchors: dict[str, Any]) -> ClaimDocuments:
     remaps = align_codes(docs)
     if remaps:
         logger.info("reconcile: canonical item-code alignment %s", "; ".join(remaps))
+    # The end date from the term clause is arithmetic, not a model call —
+    # the model only fills in when the clause was read as a bare phrase.
+    derive_end_date(docs, anchors)
     need_codes, need_date = needs(docs, anchors)
     if not (need_codes or need_date):
         return docs
@@ -360,4 +476,4 @@ def reconcile(docs: ClaimDocuments, anchors: dict[str, str]) -> ClaimDocuments:
                 cache.write_text(json.dumps(patch, ensure_ascii=False), encoding="utf-8")
             except OSError:
                 pass
-    return apply_patch(docs, patch)
+    return apply_patch(docs, patch, anchors)

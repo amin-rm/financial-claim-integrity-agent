@@ -34,7 +34,39 @@ import { Button } from "@/components/ui/button"
 import { api, exportUrl } from "@/lib/api"
 import { useLang } from "@/lib/i18n"
 import { cn, formatMoney } from "@/lib/utils"
-import type { ChangeOrderDoc, Claim, DetectedAttachment, GateRun, RunResult, Stage } from "@/types/domain"
+import type {
+  ChangeOrderDoc,
+  Claim,
+  ContractDoc,
+  DetectedAttachment,
+  EndDateDerivation,
+  GateRun,
+  RunResult,
+  Stage,
+} from "@/types/domain"
+
+/** The document filed WITH the contract at step 2: the commencement minutes
+ *  date the start of the term, so the end date every later check runs on
+ *  can be computed and confirmed here. The rest of the vendor file — the
+ *  award letter, CR, zakat, GOSI — stays at the pre-finance step, where the
+ *  client's own procedure (SP-01-04-05-02 step 6) places it. */
+const CONTRACT_PACKAGE_KEYS = ["work commencement"]
+
+/** The dated event a computed contract end date runs from, in words. */
+const ANCHOR_EN: Record<string, string> = {
+  commencement_date: "commencement date",
+  site_handover_date: "site handover date",
+  signing_date: "signing date",
+}
+const ANCHOR_AR: Record<string, string> = {
+  commencement_date: "تاريخ بدء الأعمال",
+  site_handover_date: "تاريخ تسليم الموقع",
+  signing_date: "تاريخ توقيع العقد",
+}
+const periodEn = (d: EndDateDerivation): string =>
+  [d.months ? `${d.months} month(s)` : "", d.days ? `${d.days} day(s)` : ""].filter(Boolean).join(" + ")
+const periodAr = (d: EndDateDerivation): string =>
+  [d.months ? `${d.months} شهراً` : "", d.days ? `${d.days} يوماً` : ""].filter(Boolean).join(" و")
 
 /**
  * Guided claim review — one step per review gate, mirroring the procedure
@@ -260,6 +292,46 @@ export function ReviewWizard({ existing, initialRun }: { existing?: Claim; initi
   const [boqExtracting, setBoqExtracting] = React.useState(false)
   const [boqNote, setBoqNote] = React.useState<"suggested" | "kept" | "">("")
   const [endDateNote, setEndDateNote] = React.useState(false)
+  // How a suggested end date was arrived at when no page prints it: the
+  // term clause added to a dated event — the reviewer confirms the working,
+  // not just the number.
+  const [endDateDerived, setEndDateDerived] = React.useState<EndDateDerivation | null>(null)
+  // The contract as last read at this step — re-derived when the commencement
+  // minutes arrive after it (the reviewer may pick the files in any order).
+  const [contractRead, setContractRead] = React.useState<ContractDoc | null>(null)
+
+  /** The commencement minutes among the detections, as the derivation wants
+   *  them: the day the works started (else the minutes' date), file, page. */
+  const commencementOf = (dets: DetectedAttachment[]) => {
+    const m = dets.find((d) => d.doc_key === "work commencement")
+    const date = m?.fields.commencement_date || m?.fields.issue_date || ""
+    return m && /^\d{4}-\d{2}-\d{2}/.test(date) ? { commencement_date: date.slice(0, 10), file_name: m.file_name, page: m.page } : null
+  }
+
+  /** Suggest the end date from a contract read, never over a typed value;
+   *  the note says whether it was printed or computed. */
+  const suggestEndDate = (contract: ContractDoc | null) => {
+    const end = contract?.end_date ?? ""
+    if (!/^\d{4}-\d{2}-\d{2}/.test(end)) return
+    setFields((prev) => {
+      if (prev.contract_end_date && !endDateNote) return prev
+      return { ...prev, contract_end_date: end.slice(0, 10) }
+    })
+    setEndDateNote(true)
+    setEndDateDerived(contract?.end_date_derived ?? null)
+  }
+
+  /** The contract with its end date derived from the minutes when both are
+   *  on hand — a failure leaves the read as it was (suggestion only). */
+  const withMinutes = async (contract: ContractDoc | null, dets: DetectedAttachment[]): Promise<ContractDoc | null> => {
+    const minutes = commencementOf(dets)
+    if (!contract || !minutes || !contract.term) return contract
+    try {
+      return await api.deriveEndDate(contract, minutes)
+    } catch {
+      return contract
+    }
+  }
 
   /** On BoQ pick: read it and SUGGEST the summed line total as the contract
    *  value when the reviewer hasn't provided one — a vendor document never
@@ -287,15 +359,15 @@ export function ReviewWizard({ existing, initialRun }: { existing?: Claim; initi
           setBoqNote("kept")
         }
       }
-      // Contract end date: suggest from the header, never overwrite a value
-      // the reviewer already typed. The suggestion is flagged for explicit
-      // confirmation — it feeds the step-4 delay inference, and a wrong date
-      // fabricates delay (or hides real delay) downstream.
-      const end = read?.contract?.end_date ?? ""
-      if (/^\d{4}-\d{2}-\d{2}/.test(end) && !fields.contract_end_date) {
-        setFields((prev) => (prev.contract_end_date ? prev : { ...prev, contract_end_date: end.slice(0, 10) }))
-        setEndDateNote(true)
-      }
+      // Contract end date: suggest from the read — printed, or computed from
+      // the term clause and the commencement minutes when those are already
+      // filed — never over a value the reviewer typed. The suggestion is
+      // flagged for explicit confirmation — it feeds the step-4 delay
+      // inference, and a wrong date fabricates delay (or hides real delay)
+      // downstream.
+      const contract = await withMinutes(read?.contract ?? null, attachDetections)
+      setContractRead(contract)
+      suggestEndDate(contract)
     } catch {
       // Suggestion only — extraction failure leaves the form fully manual.
     } finally {
@@ -388,6 +460,13 @@ export function ReviewWizard({ existing, initialRun }: { existing?: Claim; initi
         ...prev.filter((d) => !det.some((n) => n.file_name === d.file_name)),
         ...det,
       ])
+      // The minutes arriving after the contract: the end date is computed
+      // now, from the term clause the contract read already holds.
+      if (det.some((d) => d.doc_key === "work commencement") && contractRead?.term) {
+        const contract = await withMinutes(contractRead, det)
+        setContractRead(contract)
+        suggestEndDate(contract)
+      }
     } catch {
       // Detection failure never blocks the flow — file in as unidentified.
       setAttachDetections((prev) => [
@@ -532,18 +611,24 @@ export function ReviewWizard({ existing, initialRun }: { existing?: Claim; initi
             )
           )
         }
-        if (stepNo === 5) {
-          // The attachment list is DERIVED from what the agent identified in
-          // the uploads (plus the step-2 contract/BoQ) — not from checkboxes.
-          // The whole list travels on every step-5 run: a document kept from
-          // an earlier submission stays staged server-side, one removed here
-          // is dropped there, and only new picks are uploaded.
+        // Vendor-file documents travel at the step they are filed: the
+        // contract package (award letter, commencement minutes) at step 2,
+        // the certificates at step 5. The attachment list is DERIVED from
+        // what the agent identified in the uploads (plus the step-2
+        // contract/BoQ) — not from checkboxes. The whole list travels on
+        // every such run: a document kept from an earlier submission stays
+        // staged server-side, one removed here is dropped there, and only
+        // new picks are uploaded.
+        const sendsAttachments = stepNo === 5 || (stepNo === 2 && (attachFiles.length > 0 || attachDetections.length > 0))
+        if (sendsAttachments) {
           fd.append("detected_attachments", JSON.stringify(attachDetections))
           for (const f of attachFiles) fd.append("attachment_docs", f)
+        }
+        if (stepNo === 5) {
           for (const f of otherFiles) fd.append("other", f)
         }
         current = await api.update(current.id, fd)
-        if (stepNo === 5) {
+        if (sendsAttachments) {
           // Now staged: later runs keep these by name instead of re-uploading.
           setAttachFiles([])
           setAttachDetections(current.documents.detected_attachments)
@@ -1203,13 +1288,112 @@ export function ReviewWizard({ existing, initialRun }: { existing?: Claim; initi
             {endDateNote && fields.contract_end_date && (
               <p className="text-warn mt-2 flex items-center gap-1.5 text-xs">
                 <CircleDashed className="size-3.5" />
-                {t(
-                  "Contract end date suggested from the contract document — it drives the final check's delay inference, so confirm it against the commencement minutes before matching.",
-                  "تاريخ نهاية العقد مقترح من مستند العقد — وهو أساس استنتاج التأخير في الفحص النهائي، فراجعه مقابل محضر بدء المشروع قبل المطابقة."
-                )}
+                {endDateDerived
+                  ? t(
+                      `Contract end date computed, not printed: ${ANCHOR_EN[endDateDerived.anchor] ?? endDateDerived.anchor} ${endDateDerived.anchor_date} + ${periodEn(endDateDerived)} per the contract's term clause. It drives the final check's delay inference — confirm the clause and the date before matching.`,
+                      `تاريخ نهاية العقد محسوب لا مطبوع: ${ANCHOR_AR[endDateDerived.anchor] ?? endDateDerived.anchor} ${endDateDerived.anchor_date} + ${periodAr(endDateDerived)} وفق بند مدة العقد. وهو أساس استنتاج التأخير في الفحص النهائي، فتحقق من البند والتاريخ قبل المطابقة.`
+                    )
+                  : t(
+                      "Contract end date suggested from the contract document — it drives the final check's delay inference, so confirm it against the commencement minutes before matching.",
+                      "تاريخ نهاية العقد مقترح من مستند العقد — وهو أساس استنتاج التأخير في الفحص النهائي، فراجعه مقابل محضر بدء المشروع قبل المطابقة."
+                    )}
               </p>
             )}
           </Section>
+
+          {/* The commencement minutes belong with the contract, not with the
+              vendor file — they date the start of the term the end date is
+              computed from. Same picker and detection as the step-5 vendor
+              file; the file stages under its doc key. */}
+          {!ro && (
+            <Section
+              title={t("Work commencement minutes", "محضر بدء الأعمال")}
+              desc={t(
+                "The minutes declare when the works started — the contract's term runs from that day, and the end date every delay check uses is computed from it.",
+                "يُعلن المحضر تاريخ بدء الأعمال — ومنه تُحتسب مدة العقد وتاريخ نهايته الذي تعتمد عليه فحوصات التأخير."
+              )}
+            >
+              <label
+                className={cn(
+                  "flex items-center gap-3 rounded-lg border border-dashed border-border p-3",
+                  attachExtracting ? "opacity-80" : "hover:bg-muted/50 cursor-pointer"
+                )}
+              >
+                {attachExtracting ? (
+                  <Loader2 className="text-primary size-4 shrink-0 animate-spin" />
+                ) : (
+                  <Upload className="text-muted-foreground size-4 shrink-0" />
+                )}
+                <span className="min-w-0 flex-1">
+                  <span className="block text-sm font-medium">
+                    {t("Upload the commencement minutes", "رفع محضر بدء الأعمال")}
+                  </span>
+                  <span className="text-muted-foreground block text-xs">
+                    {attachExtracting
+                      ? t("Identifying the document…", "جارٍ التعرف على المستند…")
+                      : t("The agent reads the day the works started and the project number", "يقرأ الوكيل تاريخ بدء الأعمال ورقم المشروع")}
+                  </span>
+                </span>
+                <input
+                  type="file"
+                  multiple
+                  className="hidden"
+                  accept=".pdf,.docx,.png,.jpg,.jpeg"
+                  onChange={(e) => {
+                    onPickAttachments(e.target.files)
+                    e.target.value = ""
+                  }}
+                />
+              </label>
+              <div className="mt-3 grid gap-2 sm:grid-cols-2">
+                {REQUIRED_ATTACHMENTS.filter((a) => CONTRACT_PACKAGE_KEYS.includes(a.key)).map((a) => {
+                  const det = attachDetections.find((d) => d.doc_key === a.key)
+                  const start = det?.fields.commencement_date || det?.fields.issue_date
+                  const summary = det
+                    ? [
+                        det.file_name + (det.page ? ` (${t("p.", "ص")} ${det.page})` : ""),
+                        det.fields.reference_no ? `${t("no.", "رقم")} ${det.fields.reference_no}` : "",
+                        a.key === "work commencement" && start ? `${t("works started", "بدء الأعمال")} ${start}` : "",
+                        det.fields.contract_no ? det.fields.contract_no : "",
+                      ]
+                        .filter(Boolean)
+                        .join(" — ")
+                    : t("Awaiting upload", "بانتظار الرفع")
+                  return (
+                    <div
+                      key={a.key}
+                      className={cn(
+                        "flex items-center gap-2.5 rounded-lg border p-2.5 text-sm",
+                        det ? "border-ok/30 bg-ok/5" : "border-dashed border-border"
+                      )}
+                    >
+                      {det ? (
+                        <Check className="text-ok size-4 shrink-0" />
+                      ) : (
+                        <CircleDashed className="text-muted-foreground/60 size-4 shrink-0" />
+                      )}
+                      <span className="min-w-0 flex-1">
+                        <span className="block font-medium">{pick(a.en, a.ar)}</span>
+                        <span className="text-muted-foreground block truncate text-xs" dir="auto">
+                          {summary}
+                        </span>
+                      </span>
+                      {det && (
+                        <Button
+                          variant="ghost"
+                          size="icon"
+                          aria-label={t("Remove document", "إزالة المستند")}
+                          onClick={() => removeAttachment(det.file_name)}
+                        >
+                          <Trash2 />
+                        </Button>
+                      )}
+                    </div>
+                  )
+                })}
+              </div>
+            </Section>
+          )}
 
           {/* Change orders: their own slot below the contract, never mixed into
               it. An ERP-sourced claim shows the section only when it has some. */}
@@ -1315,6 +1499,9 @@ export function ReviewWizard({ existing, initialRun }: { existing?: Claim; initi
           )}
           {run?.extracted && run.extracted.change_orders?.length > 0 && (
             <ChangeOrderCard claim={claim} orders={run.extracted.change_orders} />
+          )}
+          {detectedForCards.some((d) => CONTRACT_PACKAGE_KEYS.includes(d.doc_key)) && (
+            <AttachmentCards detected={detectedForCards.filter((d) => CONTRACT_PACKAGE_KEYS.includes(d.doc_key))} claim={claim} />
           )}
           <ResultActions />
         </div>
@@ -1571,8 +1758,8 @@ export function ReviewWizard({ existing, initialRun }: { existing?: Claim; initi
                     {attachExtracting
                       ? t("Identifying documents…", "جارٍ التعرف على المستندات…")
                       : t(
-                          "Award letter, work commencement minutes, CR, zakat & GOSI certificates — multiple files",
-                          "خطاب الترسية، محضر البدء، السجل التجاري، شهادتا الزكاة والتأمينات — عدة ملفات"
+                          "Award letter, CR, zakat & GOSI certificates — multiple files (the commencement minutes are filed with the contract at step 2; they can be added here too)",
+                          "خطاب الترسية والسجل التجاري وشهادتا الزكاة والتأمينات — عدة ملفات (محضر بدء الأعمال يُرفق مع العقد في الخطوة ٢، ويمكن إضافته هنا أيضاً)"
                         )}
                   </span>
                 </span>

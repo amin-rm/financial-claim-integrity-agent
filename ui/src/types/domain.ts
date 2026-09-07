@@ -141,12 +141,40 @@ export interface PenaltyTerm {
 }
 
 /** Contract/PO header as extracted from the contract document. */
+/** The contract's duration clause as printed (مدة العقد [18] شهر من تاريخ
+ *  إشعار البدء) — the term the end date is computed from when the contract
+ *  prints no calendar end date. */
+export interface ContractTerm {
+  text_ar: string
+  months: number
+  days: number
+  runs_from: "commencement" | "site_handover" | "signing" | ""
+  ref: string
+  page?: number
+  source_file?: string
+}
+
+/** How an end date no document prints was computed: the term clause added
+ *  to a dated event (the commencement minutes, the site handover, signing). */
+export interface EndDateDerivation {
+  anchor: string // commencement_date | site_handover_date | signing_date
+  anchor_date: string
+  anchor_document: string
+  anchor_file: string
+  anchor_page: number
+  months: number
+  days: number
+  by: "term" | "model"
+}
+
 export interface ContractDoc {
   contract_no: string
   start_date: string
   end_date: string
   value_base: number
   penalty_terms: PenaltyTerm[]
+  term?: ContractTerm | null
+  end_date_derived?: EndDateDerivation | null // set when end_date was computed, never when printed
   page?: number // page carrying the contract header (number, dates, value)
   source_file?: string // staged file the value was read from (a claim may hold several contract/BoQ files)
 }
