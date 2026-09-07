@@ -104,12 +104,16 @@ def change_order_html(
     po_no: str = PO_NO,
     new_end: str = "",
     prior_note: str = "",
+    vendor: dict | None = None,
+    project: str = "توريد وتركيب أثاث مكتبي للفروع",
+    original_end: str = ORIGINAL_END,
 ) -> str:
     """One approved change order (أمر تغيير) as the bank's procurement
     department issues it: the order number and date, the contract / PO it
     amends, the subject, the change value excl. and incl. VAT, the contract
     value before and after the change, and — for an extension — the new
     completion date."""
+    vendor = vendor or VENDOR
     kind_ar = {"increase": "زيادة في قيمة العقد — إضافة أعمال", "decrease": "تخفيض في قيمة العقد — حذف أعمال", "extension": "تمديد مدة العقد — بدون تغيير في القيمة"}[kind]
     kind_en = {"increase": "Increase — additional works", "decrease": "Decrease — omitted works", "extension": "Extension of time — no change in value"}[kind]
     amount_vat = round(amount_base * VAT_RATE, 2)
@@ -144,16 +148,16 @@ def change_order_html(
 <h2>مدة العقد — Contract period</h2>
 <table>
 <tr><th>تاريخ نهاية العقد الحالي</th><th>مدة التمديد</th><th>تاريخ نهاية العقد الجديد</th></tr>
-<tr><td><span dir="ltr">{ORIGINAL_END}</span></td><td>62 يوماً</td><td><b><span dir="ltr">{new_end}</span></b></td></tr>
+<tr><td><span dir="ltr">{original_end}</span></td><td>62 يوماً</td><td><b><span dir="ltr">{new_end}</span></b></td></tr>
 </table>
 <p class="clause">لا يترتب على هذا التمديد أي تغيير في قيمة العقد ({_money(old_base)} ر.س قبل الضريبة / {_money(old_total)} ر.س شامل الضريبة)،
 ولا يُعد التمديد إقراراً بأي تعويض أو مطالبة إضافية للمورد.</p>
 """
     )
     end_row = (
-        f'<tr><td><b>تاريخ نهاية العقد الجديد:</b> <span dir="ltr">{new_end}</span></td><td><b>تاريخ نهاية العقد الأصلي:</b> <span dir="ltr">{ORIGINAL_END}</span></td></tr>'
+        f'<tr><td><b>تاريخ نهاية العقد الجديد:</b> <span dir="ltr">{new_end}</span></td><td><b>تاريخ نهاية العقد الأصلي:</b> <span dir="ltr">{original_end}</span></td></tr>'
         if new_end
-        else '<tr><td colspan="2"><b>مدة العقد:</b> دون تغيير — حتى <span dir="ltr">' + ORIGINAL_END + "</span></td></tr>"
+        else '<tr><td colspan="2"><b>مدة العقد:</b> دون تغيير — حتى <span dir="ltr">' + original_end + "</span></td></tr>"
     )
     return f"""
 <body dir="rtl">
@@ -164,8 +168,8 @@ def change_order_html(
     <td><b>تاريخ أمر التغيير:</b> <span dir="ltr">{co_date}</span></td></tr>
 <tr><td><b>رقم العقد / التعميد:</b> <span dir="ltr">{contract_no}</span></td>
     <td><b>أمر الشراء:</b> <span dir="ltr">{po_no}</span></td></tr>
-<tr><td><b>المورد:</b> {VENDOR["name_ar"]} — {VENDOR["name_en"]}</td>
-    <td><b>المشروع:</b> توريد وتركيب أثاث مكتبي للفروع</td></tr>
+<tr><td><b>المورد:</b> {vendor["name_ar"]} — {vendor["name_en"]}</td>
+    <td><b>المشروع:</b> {project}</td></tr>
 <tr><td colspan="2"><b>نوع التغيير:</b> {kind_ar} — {kind_en}</td></tr>
 {end_row}
 </table>
@@ -331,6 +335,53 @@ the order — covered by `backend/tests/test_change_orders.py`.
 """
 
 
+# ── stretch: the same pair on the HHC fit-out contract (real contract, synthetic satellites)
+
+
+def hhc() -> None:
+    """A change order and a COC pair for the hhc-fitout scenario: +10% of the
+    مستخلص ٢ claim value (121,300.00 base / 139,495.00 incl. VAT) on the real
+    contract HHC00050 (20,100,000.00 base / 23,115,000.00 incl. VAT), and the
+    on-time COC printed with and without it. The parent folder's files are
+    not touched; the real contract is never copied here."""
+    import generate_hhc_scenario as hhc_gen
+
+    out = hhc_gen.OUT_DIR / "change-orders"
+    out.mkdir(parents=True, exist_ok=True)
+    co_base = round(hhc_gen.BASE * 0.10, 2)  # 121,300.00
+    co_total = round(co_base * (1 + VAT_RATE), 2)  # 139,495.00
+    new_total = round(hhc_gen.CONTRACT_TOTAL + co_total, 2)  # 23,254,495.00
+    hhc_gen.render(
+        out / "ChangeOrder-AlBait-CO-01_increase.pdf",
+        change_order_html(
+            co_no="CO-HHC-01", co_date="2026-06-20", kind="increase",
+            subject="إضافة أعمال: تأهيل الطابق العاشر (منطقة الاستقبال) وفق أسعار جدول الكميات",
+            reason="بناءً على طلب الجهة المشرفة بضم منطقة استقبال الطابق العاشر إلى نطاق الأعمال، تُضاف الكميات الموضحة "
+                   "في الملحق المرفق بأسعار الوحدات المعتمدة في جدول الكميات والأسعار.",
+            amount_base=co_base, old_base=hhc_gen.CONTRACT_BASE, contract_no=hhc_gen.CONTRACT_NO, po_no=hhc_gen.CONTRACT_NO,
+            vendor=hhc_gen.VENDOR, project="تأهيل المقر الرئيسي لشركة الصحة القابضة", original_end=hhc_gen.END_DATE,
+        ),
+    )
+    hhc_gen.render(out / "COC-HHC-00518_with-change.pdf", hhc_gen.coc_html(hhc_gen.COC_DATE_ONTIME, late=False, change_value=co_total, final_value=new_total))
+    hhc_gen.render(out / "COC-HHC-00518_without-change.pdf", hhc_gen.coc_html(hhc_gen.COC_DATE_ONTIME, late=False, change_value=0.0, final_value=hhc_gen.CONTRACT_TOTAL))
+    (out / "README.md").write_text(f"""# hhc-fitout / change-orders — the same check on the real contract
+
+A change order on the REAL 76-page contract HHC00050 ({hhc_gen.CONTRACT_BASE:,.2f} base /
+{hhc_gen.CONTRACT_TOTAL:,.2f} incl. VAT, end {hhc_gen.END_DATE}) and the on-time COC printed
+with and without it. Generated by backend/scripts/generate_change_order_scenario.py; the
+parent folder's files are untouched. Run the parent README's form values (contract value
+{hhc_gen.CONTRACT_BASE:,.0f}, Works, payment 2, prior 1 / {hhc_gen.CUMULATIVE_PRIOR:,.0f}), with:
+
+| Step 2 change order | Step 3 COC | Expected |
+| --- | --- | --- |
+| `ChangeOrder-AlBait-CO-01_increase.pdf` — CO-HHC-01, +{co_base:,.2f} base / +{co_total:,.2f} incl. VAT (10% of the مستخلص ٢ value, 0.6% of the contract) → {hhc_gen.CONTRACT_BASE + co_base:,.2f} / {new_total:,.2f} | `COC-HHC-00518_with-change.pdf` ({co_total:,.2f} / {new_total:,.2f}) | gate 2 passes with the amended value {hhc_gen.CONTRACT_BASE + co_base:,.2f}; gate 3 "COC includes the change order value" **passes** |
+| same | `COC-HHC-00518_without-change.pdf` (0.00 / {hhc_gen.CONTRACT_TOTAL:,.2f}) | gate 3 **fails** — the COC was issued without the change order |
+
+The step-4 penalty cap (20% of the contract value, p.37) now measures against the amended
+value; the contract's other facts are unchanged.
+""", encoding="utf-8")
+
+
 def main() -> None:
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     render(OUT_DIR / "ChangeOrder-Alwaha-CO-01_increase.pdf", change_order_html(**CO01))
@@ -350,6 +401,7 @@ def main() -> None:
     (OUT_DIR / "README.md").write_text(README, encoding="utf-8")
     print(f"README + {len(list(OUT_DIR.glob('*.pdf')))} PDFs in {OUT_DIR.relative_to(OUT_ROOT.parent)}")
     print(f"(contract VAT {CONTRACT_VAT:,.2f} unchanged; the parent folder's fixtures were not touched)")
+    hhc()
 
 
 if __name__ == "__main__":

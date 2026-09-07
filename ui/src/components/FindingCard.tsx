@@ -394,7 +394,7 @@ export function FindingCard({
   }
 
   const display = (v: Leaf["value"]): string => {
-    if (v === null) return "—"
+    if (v === null || v === "") return "—"
     if (typeof v === "boolean") return v ? t("yes", "نعم") : t("no", "لا")
     if (typeof v === "number") return Number.isInteger(v) ? v.toLocaleString("en-US") : v.toLocaleString("en-US", { minimumFractionDigits: 2 })
     const word = VALUE_LABELS[String(v)]

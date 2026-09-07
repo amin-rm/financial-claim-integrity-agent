@@ -193,9 +193,19 @@ def invoice_html(price_910: float) -> str:
 </body>"""
 
 
-def coc_html(coc_date: str, late: bool) -> str:
+def coc_html(coc_date: str, late: bool, *, change_value: float | None = None, final_value: float | None = None) -> str:
+    """`change_value` / `final_value` print the D365 report's قيمة طلب
+    التغيير / قيمة العقد النهائية row; None (the default) reproduces the
+    original prints, which carry no such row. The change-order scenario
+    (generate_change_order_scenario.py) prints the variants."""
     delay_days = 20 if late else 0
     yes, no = "نعم ☑", "لا ☐"
+    change_row = (
+        f'<tr><td><b>قيمة طلب التغيير:</b> {change_value:,.2f}</td>\n'
+        f'    <td><b>قيمة العقد النهائية (شامل الضريبة):</b> {final_value:,.2f}</td></tr>\n'
+        if change_value is not None and final_value is not None
+        else ""
+    )
     return f"""
 <body dir="rtl">
 <h1>محضر الإنجاز — شهادة إنجاز أعمال — Certificate of Completion</h1>
@@ -206,7 +216,7 @@ def coc_html(coc_date: str, late: bool) -> str:
     <td><b>رقم محضر الإنجاز:</b> <span dir="ltr">{COC_NO}</span></td></tr>
 <tr><td><b>نوع المستخلص:</b> دوري — المستخلص رقم ٢</td>
     <td><b>قيمة العقد (شامل الضريبة):</b> {CONTRACT_TOTAL:,.2f}</td></tr>
-</table>
+{change_row}</table>
 
 <table>
 <tr><th>رقم العقد</th><th>تاريخ محضر بدء المشروع (استلام الموقع)</th><th>تاريخ نهاية العقد (مدة خمسة أشهر)</th><th>قيمة العقد (شامل الضريبة)</th></tr>
