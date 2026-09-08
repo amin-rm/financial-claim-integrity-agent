@@ -2,10 +2,11 @@
 
 Speed comes from shape, not from a faster model: every file and every chunk
 of the claim is one independent call, all in flight together, at LOW
-reasoning effort, cached per file content. A 76-page scanned contract reads
-in ~35 s wall-clock (chunks of 10-20 pages in parallel), a one-page invoice
-in ~7 s — and a cumulative gate run that adds one document re-reads only that
-document.
+reasoning effort. A 76-page scanned contract reads in ~35 s wall-clock
+(chunks of 10-20 pages in parallel), a one-page invoice in ~7 s — and a
+cumulative gate run that adds one document reads only that document: every
+staged file's read is kept on the claim (extraction/reads.py), and the read
+made when the reviewer picked the file is the one the runs use.
 
 Azure CU is not called here at all; see extraction/locate.py for the only
 remaining CU use (one-page polygons for the evidence viewer).
@@ -17,6 +18,7 @@ import logging
 from pathlib import Path
 
 from app.domain.models import Claim, ClaimDocuments
+from app.services.extraction import reads as reads_store
 from app.services.extraction.common import inject_qr, merge_erp
 from app.services.extraction.gpt_vision import merge_reads, read_files, to_documents
 from app.services.extraction.reconcile import reconcile
@@ -69,7 +71,23 @@ class GptVisionExtractor:
             return claim.documents  # nothing staged — the documents exist only as ERP data
 
         files.sort(key=lambda fp: _PRIORITY.get(fp[0].doc_type, 9))
-        reads = read_files([(path, meta.doc_type) for meta, path in files])
+        # Each file is read ONCE per claim: a run reads only the files it has
+        # no read for (a pick-time read counts), and keeps what it read for
+        # the runs of the later steps. See extraction/reads.py.
+        keys = [reads_store.file_key(path, meta.doc_type) for meta, path in files]
+        reads: list[dict | None] = [reads_store.recall(claim.id, k, path) for k, (_, path) in zip(keys, files)]
+        pending = [i for i, r in enumerate(reads) if r is None]
+        if pending:
+            logger.info(
+                "claim %s: reading %d of %d staged file(s): %s",
+                claim.id, len(pending), len(files), ", ".join(files[i][1].name for i in pending),
+            )
+            fresh = read_files([(files[i][1], files[i][0].doc_type) for i in pending])
+            for i, r in zip(pending, fresh):
+                reads[i] = r
+                if r is not None:
+                    reads_store.remember(claim.id, keys[i], r)
+        reads_store.forget_others(claim.id, set(keys))
         ok = [r for r in reads if r]
         for (meta, path), r in zip(files, reads):
             if r is None:

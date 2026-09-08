@@ -284,12 +284,17 @@ def _read_single(upload: UploadFile, doc_type: str):
     path = PROJECT_ROOT / staged.path
     try:
         if engine == "gpt":
+            from app.services.extraction import reads
             from app.services.extraction.gpt_vision import read_file, to_documents
 
             try:
-                return to_documents(read_file(path, doc_type))
+                read = read_file(path, doc_type)
             except Exception as exc:
                 raise HTTPException(status_code=422, detail=f"Read failed: {exc}") from exc
+            # The run that follows adopts this read instead of reading the
+            # same file again (extraction/reads.py).
+            reads.park_pick_read(path, doc_type, read)
+            return to_documents(read)
         from app.services.extraction.cu_client import analyze_layout
         from app.services.extraction.structuring import structure_documents
 
@@ -319,6 +324,10 @@ def _discard_prefill(path: Path) -> None:
                 shutil.rmtree(batch, ignore_errors=True)
     except OSError:
         pass
+    # Pick-time reads nobody staged within the hour go the same way.
+    from app.services.extraction import reads
+
+    reads.sweep_parked()
 
 
 class ContractExtract(BaseModel):
@@ -426,9 +435,17 @@ def _read_many(uploads: list[UploadFile], doc_type: str):
             from app.services.extraction.gpt_vision import merge_reads, read_files, to_documents
             from app.services.extraction.reconcile import derive_end_date
 
-            reads = [r for r in read_files([(p, doc_type) for p in paths]) if r]
+            from app.services.extraction import reads as reads_store
+
+            per_file = read_files([(p, doc_type) for p in paths])
+            reads = [r for r in per_file if r]
             if not reads:
                 raise HTTPException(status_code=422, detail="Read failed: none of the files could be read")
+            # Each file's own read is parked for the run that follows to adopt
+            # (extraction/reads.py); the merge below is only the suggestion.
+            for p, r in zip(paths, per_file):
+                if r is not None:
+                    reads_store.park_pick_read(p, doc_type, r)
             merged = merge_reads(reads)
             docs = to_documents(merged)
             # A contract that prints its own commencement / handover date

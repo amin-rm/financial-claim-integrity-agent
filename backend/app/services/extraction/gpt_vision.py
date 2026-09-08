@@ -1276,17 +1276,22 @@ def _read_units(units: list[Unit], client: Any) -> list[dict[str, Any] | None]:
 # ── file-level read with cache ───────────────────────────────────────────────
 
 
-def _file_cache_key(path: Path, data: bytes, *, max_pages: int | None) -> Path:
+def read_stamp(*, max_pages: int | None = None) -> str:
+    """Everything that shapes a read besides the file: prompts, model, chunking,
+    render and verify settings. A read kept anywhere (the per-claim file reads,
+    the optional content cache) carries it, so a changed prompt or model reads
+    the same file afresh. The verify prompt is part of it too: its values are
+    baked into the merged read."""
     s = get_settings()
-    # The verify prompt is part of the stamp too: its values are baked into
-    # the cached merge, so a change to it must re-read as much as a change
-    # to the full read's schema does.
-    stamp = (
+    return (
         f"{READ_SYSTEM}\x00{KEY_FIELDS_SYSTEM}\x00{vision_model()}\x00{s.gpt_vision_chunk_pages}\x00{max_pages or 0}"
         f"\x00img{s.gpt_vision_render_dpi}\x00passes{s.gpt_vision_passes}/{s.gpt_vision_consensus_max_pages}"
         f"\x00verify{int(s.gpt_vision_verify)}\x00text{int(s.gpt_vision_text_layer)}\x00readhint1"
     )
-    digest = hashlib.sha256(data + b"\x00" + stamp.encode("utf-8")).hexdigest()
+
+
+def _file_cache_key(path: Path, data: bytes, *, max_pages: int | None) -> Path:
+    digest = hashlib.sha256(data + b"\x00" + read_stamp(max_pages=max_pages).encode("utf-8")).hexdigest()
     return _CACHE_DIR / f"{digest}.json"
 
 
