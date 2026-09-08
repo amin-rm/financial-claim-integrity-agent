@@ -222,7 +222,9 @@ def test_verify_read_parses_the_coc_net_and_vat(monkeypatch):
     monkeypatch.setattr(gv, "unit_blocks", lambda unit: [])
     out = gv.read_key_fields(gv.Unit(path=Path("x.pdf"), doc_type="coc"), client=object())
     assert out["coc"]["claim_net"] == 316362.0 and out["coc"]["vat_amount"] == 47454.3
-    assert out["coc"]["contract_end_date"] == "2026-04-10" and out["coc"]["invoice_ref"] == "INV/2026/00070"
+    # COC dates come back as printed: the print's day/month order is settled
+    # afterwards from the page (text_layer.settle_coc_dates).
+    assert out["coc"]["contract_end_date"] == "10/04/2026" and out["coc"]["invoice_ref"] == "INV/2026/00070"
 
 
 CONTRACT_TEXT = (

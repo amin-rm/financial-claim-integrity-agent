@@ -186,8 +186,12 @@ RULES
   exactly as printed (0.00 stays 0; a negative figure keeps its sign),
   final_contract_value_with_vat = قيمة العقد النهائية (شامل الضريبة),
   award_letter_no = رقم خطاب الترسية, site_handover_date = تاريخ محضر تسليم
-  الموقع / بداية الخدمة. A COC that quotes the contract value is still not a
-  contract: leave "contract" null.
+  الموقع / بداية الخدمة. EVERY COC date (coc_date, contract_start_date,
+  contract_end_date, site_handover_date) is copied EXACTLY as printed —
+  digits and separators, day and month in the printed order, never
+  reordered or converted ("07/06/2026" stays "07/06/2026"): the D365 print
+  is month-first and the system resolves the order. A COC that quotes the
+  contract value is still not a contract: leave "contract" null.
 - "change_orders" = every CHANGE ORDER present: a letter / order / request
   (أمر تغيير, خطاب تغيير, طلب تغيير, أمر تعديل, change order, variation
   order) approving a change to the contract — زيادة / إضافة أعمال / أعمال
@@ -269,7 +273,10 @@ INCLUDING VAT (إجمالي المطالبة / شامل الضريبة), never t
 the VAT line; coc.claim_net is the pre-VAT قيمة المطالبة الحالية and
 coc.vat_amount the مبلغ الضريبة line; coc.invoice_ref is رقم المطالبة
 المالية; coc.contract_no / contract_end_date are رقم التعميد / العقد and
-تاريخ نهاية التعميد / العقد. contract.value_base is the contract value EXCLUDING VAT
+تاريخ نهاية التعميد / العقد. coc dates (coc_date, contract_start_date,
+contract_end_date, site_handover_date) are copied exactly as printed, in
+the printed day/month order ("07/06/2026" stays "07/06/2026") — the system
+resolves the order. contract.value_base is the contract value EXCLUDING VAT
 (قبل الضريبة); contract.value_with_vat the figure labelled شامل الضريبة —
 never put the incl-VAT figure in value_base.
 """
@@ -299,12 +306,14 @@ _MONEY_FIELDS = {
 }
 
 
-def _key_values(block: dict[str, Any], fields: tuple[str, ...]) -> dict[str, Any]:
+def _key_values(block: dict[str, Any], fields: tuple[str, ...], *, raw_dates: bool = False) -> dict[str, Any]:
     """Typed, non-empty values of one focused-read block. A 0 is dropped like
     an absence — deliberately also for the COC's قيمة طلب التغيير: a focused
     read that emits 0 for a field it did not find must never overwrite a
     printed change value with the client's failure signal; a printed 0.00
-    is what the full read (two passes, text layer) returns anyway."""
+    is what the full read (two passes, text layer) returns anyway.
+    `raw_dates`: keep date strings as printed (the COC — its month-first
+    print is settled later from the page, see text_layer.settle_coc_dates)."""
     vals: dict[str, Any] = {}
     for f in fields:
         v = block.get(f)
@@ -321,7 +330,7 @@ def _key_values(block: dict[str, Any], fields: tuple[str, ...]) -> dict[str, Any
             except (TypeError, ValueError):
                 continue
         elif f.endswith("_date"):
-            v = normalize_date(str(v).strip())
+            v = str(v).strip() if raw_dates else normalize_date(str(v).strip())
         else:
             v = str(v).strip()
         vals[f] = v
@@ -359,7 +368,7 @@ def read_key_fields(unit: Unit, *, client: Any | None = None, text: str = "") ->
             continue
         if not isinstance(block, dict):
             continue
-        vals = _key_values(block, fields)
+        vals = _key_values(block, fields, raw_dates=(section == "coc"))
         if vals:
             out[section] = vals
     return out
@@ -776,7 +785,10 @@ def normalize_date(value: Any) -> Any:
 
 def _normalize_dates(obj: Any) -> Any:
     if isinstance(obj, dict):
-        return {k: (normalize_date(v) if k.endswith("_date") else _normalize_dates(v)) for k, v in obj.items()}
+        # The COC's dates stay AS PRINTED: the D365 print is month-first and
+        # text_layer.settle_coc_dates resolves the order from the print
+        # itself — a day-first parse here would swap them silently.
+        return {k: (v if k == "coc" else normalize_date(v) if k.endswith("_date") else _normalize_dates(v)) for k, v in obj.items()}
     if isinstance(obj, list):
         return [_normalize_dates(x) for x in obj]
     return obj
@@ -1204,6 +1216,36 @@ def vote(reads: list[dict[str, Any]]) -> dict[str, Any]:
     return {"docs": docs, "anchors": anchors}
 
 
+def _settle_coc_dates(settled: dict[str, Any], text: str, unit: Unit) -> None:
+    """The COC's dates, copied as printed, become ISO in the order the
+    print uses (text_layer.settle_coc_dates); an anchor lifted from the
+    same print (the site handover date) follows the settled value."""
+    coc = settled.get("docs", {}).get("coc")
+    if not isinstance(coc, dict):
+        return
+    fixed = text_layer.settle_coc_dates(coc, text)
+    if fixed:
+        logger.info("coc dates settled %s chunk %d: %s", unit.path.name, unit.chunk_index + 1, "; ".join(fixed))
+    if unit.doc_type != "coc":
+        return
+    # Anchors lifted from the same print resolve by the same convention.
+    printed = text_layer.printed_dates(text)
+    convention = text_layer.slash_convention(printed)
+    for key, entry in (settled.get("anchors") or {}).items():
+        if not isinstance(entry, dict):
+            continue
+        resolved = text_layer.resolve_coc_date(str(entry.get("date") or ""), printed, convention)
+        if resolved and resolved != entry.get("date"):
+            logger.info("coc anchor settled %s: %s %r -> %r", unit.path.name, key, entry.get("date"), resolved)
+            entry["date"] = resolved
+    anchor = (settled.get("anchors") or {}).get("site_handover_date")
+    handover = coc.get("site_handover_date")
+    if isinstance(anchor, dict) and handover and anchor.get("date") != handover:
+        p = _YMD.match(str(anchor.get("date") or ""))
+        if p and f"{int(p.group(1)):04d}-{int(p.group(3)):02d}-{int(p.group(2)):02d}" == handover:
+            anchor["date"] = handover  # the same printed date, read in the other order
+
+
 def _passes_for(unit: Unit) -> int:
     s = get_settings()
     return max(1, s.gpt_vision_passes) if unit.page_count <= s.gpt_vision_consensus_max_pages else 1
@@ -1267,6 +1309,7 @@ def _read_units(units: list[Unit], client: Any) -> list[dict[str, Any] | None]:
             fixed = text_layer.reconcile(settled["docs"], texts[ui])
             if fixed:
                 logger.info("text layer settled %s chunk %d: %s", units[ui].path.name, units[ui].chunk_index + 1, "; ".join(fixed))
+        _settle_coc_dates(settled, texts[ui], units[ui])
         return settled
 
     with ThreadPoolExecutor(max_workers=workers) as pool:

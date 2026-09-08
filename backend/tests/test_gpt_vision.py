@@ -269,7 +269,13 @@ def test_printed_day_month_year_dates_become_iso():
     assert gv.normalize_date("1447/01/15") == "1447-01-15"  # Hijri-looking ISO passes through untouched
     out = gv.validate_read({"coc": {"coc_no": "C", "coc_date": "12-07-2026"}, "invoice": {"invoice_no": "I", "invoice_date": "10/07/2026", "lines": []},
                             "contract": {"contract_no": "K", "start_date": "2024-12-25", "end_date": "خمسة أشهر"}})
-    assert out["docs"]["coc"]["coc_date"] == "2026-07-12" and out["docs"]["invoice"]["invoice_date"] == "2026-07-10"
+    # The COC's dates stay as printed until text_layer.settle_coc_dates
+    # resolves the print's day/month order (the D365 report is month-first).
+    assert out["docs"]["coc"]["coc_date"] == "12-07-2026" and out["docs"]["invoice"]["invoice_date"] == "2026-07-10"
+    from app.services.extraction import text_layer as tl
+
+    tl.settle_coc_dates(out["docs"]["coc"], "")
+    assert out["docs"]["coc"]["coc_date"] == "2026-07-12"  # a dash date is day-first
     assert out["docs"]["contract"]["end_date"] == "خمسة أشهر"
 
 

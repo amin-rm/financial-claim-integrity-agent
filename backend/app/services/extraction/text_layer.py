@@ -507,6 +507,135 @@ def _reconcile_contract(con: dict[str, Any], norm: str) -> list[str]:
     return changed
 
 
+# ── COC dates: the D365 completion certificate prints month-first ────────────
+# Read on the client's own prints (four distinct محضر الإنجاز, 2026-09-08):
+# every SLASH date the report generates (التاريخ, تاريخ التعميد, تاريخ نهاية
+# التعميد, تاريخ محضر تسليم الموقع) is MM/DD/YYYY — 08/18/2026, 12/17/2025,
+# 07/13/2028, 01/20/2026 — while the signature block's DASH dates are
+# DD-MM-YYYY (18-08-2026) and restate the header date. The reader copies the
+# strings as printed; this settles the order in code: an unambiguous printed
+# date (a part above 12) decides for the whole print, else the dash/slash
+# pair does, else the report's known convention. One print, one convention.
+COC_DATE_FIELDS = ("coc_date", "contract_start_date", "contract_end_date", "site_handover_date")
+_NUM_DATE = re.compile(r"(?<![\d/\-.])(\d{1,4})([/\-.])(\d{1,2})\2(\d{1,4})(?![\d/\-.])")
+_INVISIBLE = re.compile("[\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]")
+
+
+def _fold(s: str) -> str:
+    """ASCII digits, bidi / zero-width marks dropped — what a date match needs."""
+    return _INVISIBLE.sub("", (s or "").translate(_AR_DIGITS))
+
+
+class PrintedDate:
+    __slots__ = ("a", "b", "y", "sep", "iso")
+
+    def __init__(self, a: int, b: int, y: int, sep: str, iso: bool):
+        self.a, self.b, self.y, self.sep, self.iso = a, b, y, sep, iso
+
+
+def printed_dates(text: str) -> list[PrintedDate]:
+    """Every numeric date the text prints: (first part, second part, year,
+    separator); an ISO print is flagged and carries (month, day)."""
+    out: list[PrintedDate] = []
+    for m in _NUM_DATE.finditer(_fold(text)):
+        p1, sep, p2, p3 = m.group(1), m.group(2), m.group(3), m.group(4)
+        if len(p1) == 4 and len(p3) <= 2:
+            out.append(PrintedDate(int(p2), int(p3), int(p1), sep, True))
+        elif len(p3) == 4 and len(p1) <= 2:
+            out.append(PrintedDate(int(p1), int(p2), int(p3), sep, False))
+    return out
+
+
+def slash_convention(dates: list[PrintedDate]) -> str | None:
+    """"mdy" / "dmy" for the slash dates of one print, None when the print
+    does not say: an unambiguous slash date decides; else a dash date (the
+    day-first signature block) that restates a slash date decides."""
+    slash = [d for d in dates if d.sep == "/" and not d.iso]
+    votes: set[str] = set()
+    for d in slash:
+        if d.a > 12 >= d.b:
+            votes.add("dmy")
+        elif d.b > 12 >= d.a:
+            votes.add("mdy")
+    if votes:
+        return votes.pop() if len(votes) == 1 else None
+    dash = [d for d in dates if d.sep != "/" and not d.iso and d.a != d.b]
+    for s in slash:
+        for h in dash:
+            if h.y != s.y:
+                continue
+            if (s.a, s.b) == (h.b, h.a):
+                votes.add("mdy")
+            elif (s.a, s.b) == (h.a, h.b):
+                votes.add("dmy")
+    return votes.pop() if len(votes) == 1 else None
+
+
+def _iso(y: int, mo: int, d: int) -> str | None:
+    """ISO of a Gregorian calendar date; None for an impossible one or a
+    Hijri year (1447/01/01 is not the year 1447 AD — left as printed)."""
+    if not 1900 <= y <= 2200:
+        return None
+    try:
+        import datetime as _dt
+
+        return _dt.date(y, mo, d).isoformat()
+    except ValueError:
+        return None
+
+
+def resolve_coc_date(value: str, printed: list[PrintedDate], convention: str | None, *, default_slash: str = "mdy") -> str | None:
+    """ISO for one COC date the reader returned — as printed ("07/06/2026",
+    "06-07-2026") or already reordered by the model ("2026-06-07"). A slash
+    string follows the print's convention (its own unambiguous parts first);
+    a dash / dot string is day-first unless impossible; a model-derived ISO
+    date is re-ordered only when the page prints that day/month pair as a
+    slash date and the convention says the other order. None = not a date."""
+    s = _fold(value).strip()
+    m = _NUM_DATE.fullmatch(s)
+    if not m:
+        return None
+    p1, sep, p2, p3 = m.group(1), m.group(2), m.group(3), m.group(4)
+    if len(p1) == 4:
+        y, mo, d = int(p1), int(p2), int(p3)
+        pair = [p for p in printed if p.sep == "/" and not p.iso and p.y == y and {p.a, p.b} == {mo, d}]
+        if not pair or mo == d:
+            return _iso(y, mo, d)
+        p = pair[0]
+        mo, d = (p.a, p.b) if (convention or default_slash) == "mdy" else (p.b, p.a)
+        return _iso(y, mo, d)
+    if len(p3) != 4:
+        return None
+    a, b, y = int(p1), int(p2), int(p3)
+    if sep == "/":
+        c = "dmy" if a > 12 >= b else "mdy" if b > 12 >= a else (convention or default_slash)
+        mo, d = (a, b) if c == "mdy" else (b, a)
+    else:
+        d, mo = (b, a) if a <= 12 < b else (a, b)
+    return _iso(y, mo, d)
+
+
+def settle_coc_dates(coc: Any, text: str, *, default_slash: str = "mdy") -> list[str]:
+    """Settle every COC date field to ISO, in place; returns the log of the
+    changes. Works with or without a text layer (a scan settles from the
+    strings the reader copied, by their own unambiguous parts and the
+    report's convention)."""
+    if not isinstance(coc, dict):
+        return []
+    printed = printed_dates(text)
+    convention = slash_convention(printed)
+    changed: list[str] = []
+    for f in COC_DATE_FIELDS:
+        cur = coc.get(f)
+        if not isinstance(cur, str) or not cur.strip():
+            continue
+        new = resolve_coc_date(cur, printed, convention, default_slash=default_slash)
+        if new and new != cur:
+            coc[f] = new
+            changed.append(f"coc.{f}: {cur!r} -> {new!r}")
+    return changed
+
+
 def _restyle(original: str, alt: str) -> str:
     """Give the text-layer token the original's casing when it is the same
     token up to case ("inv-…" back to "INV-…"); digits-only stays as is."""
