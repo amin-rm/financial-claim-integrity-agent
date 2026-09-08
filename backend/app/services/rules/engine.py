@@ -248,6 +248,12 @@ class AmendedContract:
     original: float = 0.0
     value: float = 0.0
     end_date: str = ""
+    # The header carried the VAT-inclusive figure (D365's قيمة التعميد, as the
+    # COC restates it) and `original` is the contract document's base instead.
+    header_with_vat: float = 0.0
+    # The header value as the rules read it (the base above when the header
+    # was VAT-inclusive) — what the evidence shows as "contract_value".
+    header: float = 0.0
     applied: list[ChangeOrderDoc] = field(default_factory=list)  # amend the contract (matched or unverifiable)
     excluded: list[ChangeOrderDoc] = field(default_factory=list)  # reference another contract / PO
     unverifiable: list[ChangeOrderDoc] = field(default_factory=list)  # no reference on one side (applied, warned)
@@ -315,13 +321,38 @@ def change_order_status(co: ChangeOrderDoc, claim_refs: set[str]) -> str:
     return "matched" if refs & claim_refs else "unverifiable"
 
 
+def header_base(claim: Claim) -> tuple[float, float]:
+    """The claim header's contract value as a PRE-VAT figure, and the
+    VAT-inclusive figure the header actually carried (0 when it did not).
+
+    The header field is defined as the base, but D365's قيمة التعميد is the
+    VAT-inclusive contract value — the COC restates it as شامل الضريبة — and
+    the reviewer types it as is (every client claim so far). When the header
+    equals the contract document's printed VAT-inclusive figure, the base is
+    the document's (derived at 15%), so the progress-payment ceiling and the
+    penalty basis are not 15% too generous. Anything else is taken as typed."""
+    v = claim.contract_value
+    c = claim.documents.contract
+    if (
+        v > 0
+        and c is not None
+        and c.value_with_vat > 0
+        and c.value_base > 0
+        and abs(v - c.value_with_vat) <= 1.0
+        and abs(v - c.value_base) > 1.0
+    ):
+        return c.value_base, v
+    return v, 0.0
+
+
 def amended_contract(claim: Claim) -> AmendedContract:
     """The one place the amended contract value / end date are computed.
     Change orders are de-duplicated by number (the same order uploaded twice
     counts once), classified against the claim's contract references, and
     the applied ones added to the header's ORIGINAL value — unless the
     reviewer already typed the amended value (double-count guard)."""
-    am = AmendedContract(original=claim.contract_value, value=claim.contract_value)
+    header, header_with_vat = header_base(claim)
+    am = AmendedContract(original=header, value=header, header_with_vat=header_with_vat, header=header)
     orders = claim.documents.change_orders
     if not orders:
         return am
@@ -348,14 +379,14 @@ def amended_contract(claim: Claim) -> AmendedContract:
     total = am.total_base
     contract = claim.documents.contract
     doc_base = contract.value_base if contract is not None else 0.0
-    if am.amends_value and claim.contract_value > 0 and doc_base > 0 and abs(total) > _CO_TOL and abs(claim.contract_value - (doc_base + total)) <= _CO_TOL:
+    if am.amends_value and header > 0 and doc_base > 0 and abs(total) > _CO_TOL and abs(header - (doc_base + total)) <= _CO_TOL:
         # The header value already IS document base + change orders: the
         # reviewer typed the amended figure. Use it as such, never add again.
         am.already_included = True
         am.original = doc_base
-        am.value = claim.contract_value
-    elif claim.contract_value > 0:
-        am.value = round(claim.contract_value + total, 2)
+        am.value = header
+    elif header > 0:
+        am.value = round(header + total, 2)
     return am
 
 
@@ -364,15 +395,21 @@ def _ceiling(claim: Claim) -> tuple[float, AmendedContract]:
     amended value once change orders with a value are applied, else the
     header's."""
     am = amended_contract(claim)
-    return (am.value if am.amends_value else claim.contract_value), am
+    return (am.value if am.amends_value else am.original), am
 
 
 def _co_evidence(am: AmendedContract) -> dict:
     """The keys an amended check adds to its evidence — only when change
-    orders with a value exist, so evidence without them is unchanged."""
-    if not am.amends_value:
-        return {}
-    return {"change_orders_total": am.total_base, "amended_contract_value": am.value if am.value > 0 else None}
+    orders with a value exist, so evidence without them is unchanged; plus
+    the header's VAT-inclusive figure when the base was taken from the
+    contract document instead."""
+    out: dict = {}
+    if am.header_with_vat > 0:
+        out["header_contract_value_with_vat"] = am.header_with_vat
+        out["contract_value_base"] = am.original
+    if am.amends_value:
+        out |= {"change_orders_total": am.total_base, "amended_contract_value": am.value if am.value > 0 else None}
+    return out
 
 
 def _co_numbers(orders: list[ChangeOrderDoc]) -> str:
@@ -632,7 +669,7 @@ def cumulative_within_contract(claim: Claim, params: dict) -> CheckOutcome:
             else f"إجمالي المطالبات (بدون الضريبة) {cumulative:,.2f} يتجاوز قيمة العقد {ceiling:,.2f} بمقدار {-remaining:,.2f}."
         )
         + note_ar,
-        evidence={"cumulative_base": cumulative, "contract_value": claim.contract_value, "remaining": remaining, **_co_evidence(am)},
+        evidence={"cumulative_base": cumulative, "contract_value": am.header, "remaining": remaining, **_co_evidence(am)},
     )
 
 
@@ -705,13 +742,13 @@ def claim_type_consistent(claim: Claim, params: dict) -> CheckOutcome:
                     "وفق سجل الصرف ليست هذه الدفعة النهائية؛ يجب تعديل نوع المستخلص لدوري."
                 )
                 + note_ar,
-                evidence={"claim_type": claim.claim_type.value, "remaining_after_claim": shortfall, "contract_value": claim.contract_value, **_co_evidence(am)},
+                evidence={"claim_type": claim.claim_type.value, "remaining_after_claim": shortfall, "contract_value": am.header, **_co_evidence(am)},
             )
         return CheckOutcome(
             ok=True,
             detail_en="Final claim type is consistent — the contract value is fully consumed." + note_en,
             detail_ar="نوع المستخلص النهائي متسق — قيمة العقد مستنفدة بالكامل." + note_ar,
-            evidence={"claim_type": claim.claim_type.value, "contract_value": claim.contract_value, **_co_evidence(am)},
+            evidence={"claim_type": claim.claim_type.value, "contract_value": am.header, **_co_evidence(am)},
         )
     if claim.claim_type is ClaimType.first and claim.prior_payment_count > 0:
         return CheckOutcome(
@@ -734,7 +771,7 @@ def claim_type_consistent(claim: Claim, params: dict) -> CheckOutcome:
             )
             + note_en,
             detail_ar="هذه المطالبة تستنفد كامل قيمة العقد المتبقية لكن نوعها ليس نهائياً — يُتوقع مستخلص نهائي." + note_ar,
-            evidence={"claim_type": claim.claim_type.value, "remaining_after_claim": remaining, "contract_value": claim.contract_value, **_co_evidence(am)},
+            evidence={"claim_type": claim.claim_type.value, "remaining_after_claim": remaining, "contract_value": am.header, **_co_evidence(am)},
         )
     return CheckOutcome(
         ok=True,
@@ -779,7 +816,7 @@ def final_claim_closes_contract(claim: Claim, params: dict) -> CheckOutcome:
             else f"دفعة نهائية: الإجمالي (بدون الضريبة) {cumulative:,.2f} يجب أن يساوي قيمة العقد {ceiling:,.2f} (الفارق {difference:+,.2f})."
         )
         + note_ar,
-        evidence={"cumulative_base": cumulative, "contract_value": claim.contract_value, "difference": difference, **_co_evidence(am)},
+        evidence={"cumulative_base": cumulative, "contract_value": am.header, "difference": difference, **_co_evidence(am)},
     )
 
 

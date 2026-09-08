@@ -484,10 +484,13 @@ def _reconcile_contract(con: dict[str, Any], norm: str) -> list[str]:
     repair is the one printed figure read into both fields; the excl-VAT
     side is then derived (statutory 15%), mirroring the read-time rule."""
     changed: list[str] = []
+    changed += _settle_value_basis(con, norm)
     for k, other_k in (("value_with_vat", "value_base"), ("value_base", "value_with_vat")):
         cur = _f(con.get(k))
         if cur <= 0 or contains_amount(norm, cur):
             continue
+        if k == "value_base" and con.get("value_base_derived"):
+            continue  # arithmetic, not a printed figure — nothing to witness
         other = _f(con.get(other_k))
 
         def _fits(v: float) -> bool:
@@ -633,6 +636,70 @@ def settle_coc_dates(coc: Any, text: str, *, default_slash: str = "mdy") -> list
         if new and new != cur:
             coc[f] = new
             changed.append(f"coc.{f}: {cur!r} -> {new!r}")
+    return changed
+
+
+# ── the contract value's VAT basis, from the clause around the figure ─────────
+# The client's contracts print ONE figure (article 4, قيمة العقد): "القيمة
+# الإجمالية للعقد مبلغ قدره (8,508,534.90) … وتشمل كذلك كافة الرسوم والضرائب
+# بما في ذلك ضريبة القيمة المضافة" — VAT-inclusive. The reader mostly files it
+# as value_with_vat, but once in four reads put it in value_base. The text
+# layer's Arabic is glued and garbled ("فيذلكضريبةالقيمةاملضافة"), yet the
+# words survive: a figure whose surrounding clause mentions VAT without an
+# exclusion is the VAT-inclusive value; with an exclusion it is the base.
+# "ضريبة" itself is lost from some prints; "الضرائب" (taxes) and "المضافة"
+# (of القيمة المضافة, also as the ligature-broken "املضافة") survive.
+_VAT_WORDS = ("ضريب", "ضرائب", "المضافة", "املضافة", "vat")
+_EXCL_WORDS = (
+    "غيرشامل", "لاتشمل", "لايشمل", "لاتتضمن", "بدونضريب", "بدونالضريب", "قبلالضريب", "قبلضريب", "خالص", "الضريبةغير",
+    "excludingvat", "exclusiveofvat", "excl.vat", "exclvat", "beforevat", "netofvat", "plusvat", "+vat", "vatexcluded", "vatnotincluded",
+)
+_BASIS_WINDOW = 260
+
+
+def _windows(norm: str, v: float) -> list[str]:
+    """The text around every bounded occurrence of the figure, spaces removed
+    (the text layer drops or scatters them)."""
+    out: list[str] = []
+    for form in amount_forms(v):
+        i = norm.find(form)
+        while i != -1:
+            if _bounded(norm[max(0, i - 1):i + len(form) + 1], form):
+                out.append(norm[max(0, i - _BASIS_WINDOW): i + len(form) + _BASIS_WINDOW].replace(" ", ""))
+            i = norm.find(form, i + 1)
+    return out
+
+
+def printed_value_basis(norm: str, v: float) -> str | None:
+    """"incl" / "excl" when the clause around the printed figure says which
+    side of VAT it is; None when the figure is not printed or the clause is
+    silent (or contradicts itself between occurrences)."""
+    verdicts: set[str] = set()
+    for w in _windows(norm, v):
+        if not any(t in w for t in _VAT_WORDS):
+            continue
+        verdicts.add("excl" if any(t in w for t in _EXCL_WORDS) else "incl")
+    return verdicts.pop() if len(verdicts) == 1 else None
+
+
+def _settle_value_basis(con: dict[str, Any], norm: str) -> list[str]:
+    """A lone figure filed on the wrong side of VAT moves to the side the
+    printed clause names; a lone VAT-inclusive figure gets its base derived
+    (statutory 15%), flagged as derived."""
+    base, total = _f(con.get("value_base")), _f(con.get("value_with_vat"))
+    changed: list[str] = []
+    if base > 0 and (total <= 0 or con.get("value_base_derived")) and printed_value_basis(norm, base) == "incl" and total != base:
+        # the reader called the printed VAT-inclusive figure the base
+        con["value_with_vat"] = base
+        con["value_base"] = round(base / (1 + _VAT_RATE), 2)
+        con["value_base_derived"] = True
+        changed.append(f"contract.value_base: {base!r} -> {con['value_base']!r} (the printed figure includes VAT; value_with_vat = {base!r})")
+    elif total > 0 and (base <= 0 or con.get("value_base_derived")) and printed_value_basis(norm, total) == "excl":
+        # the reader called a printed pre-VAT figure the VAT-inclusive value
+        con["value_base"] = total
+        con["value_with_vat"] = 0.0
+        con["value_base_derived"] = False
+        changed.append(f"contract.value_base: {base!r} -> {total!r} (the printed figure excludes VAT; value_with_vat not printed)")
     return changed
 
 

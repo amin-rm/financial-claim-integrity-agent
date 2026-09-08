@@ -814,12 +814,17 @@ def _coerce_codes(obj: Any) -> Any:
 _VAT = 1.15
 
 
-def _fix_contract_value(contract: Any, *, into: dict[str, Any] | None = None, keys: tuple[str, str] = ("value_base", "value_with_vat")) -> None:
+def _fix_contract_value(
+    contract: Any, *, into: dict[str, Any] | None = None, keys: tuple[str, str] = ("value_base", "value_with_vat"), derive_base: bool = False
+) -> None:
     """Saudi VAT is a statutory 15%. When the reader put the SAME figure in
     both fields, or a base that is exactly the incl-VAT figure, the pre-VAT
     value is recovered arithmetically (23,115,000 → 20,100,000) instead of
     becoming the ceiling every gate measures against. `into` / `keys` apply
-    the same repair to another excl / incl-VAT pair (a change order's)."""
+    the same repair to another excl / incl-VAT pair (a change order's).
+    `derive_base` (the contract itself): a contract that prints ONE figure,
+    VAT-inclusive — the client's article 4 — leaves the base to arithmetic,
+    flagged `value_base_derived`, instead of a 0 that no gate can use."""
     if not isinstance(contract, dict):
         return
     try:
@@ -831,10 +836,15 @@ def _fix_contract_value(contract: Any, *, into: dict[str, Any] | None = None, ke
     k_base, k_total = keys
     if total > 0 and base > 0 and abs(base - total) < 1.0:
         target[k_base] = round(total / _VAT, 2)
+        if derive_base:
+            target["value_base_derived"] = True
     elif total > 0 and base > total and abs(base - total * _VAT) < 1.0:
         # base > incl-VAT is impossible; base being exactly total×1.15 means
         # the reader swapped the fields — swap them back.
         target[k_base], target[k_total] = total, base
+    elif derive_base and total > 0 and base <= 0:
+        target[k_base] = round(total / _VAT, 2)
+        target["value_base_derived"] = True
 
 
 _INCREASE_WORDS = ("increase", "addition", "add", "زياد", "إضاف", "اضاف", "أعمال إضافية", "اعمال اضافية")
@@ -947,7 +957,7 @@ def validate_read(data: dict[str, Any], *, page_offset: int = 0) -> dict[str, An
         data.pop(k, None)  # ERP-owned / upload-time — never read here
     data["boq"] = _real_boq_rows(data.get("boq"))
     _fix_penalty_per(data.get("contract"))
-    _fix_contract_value(data.get("contract"))
+    _fix_contract_value(data.get("contract"), derive_base=True)
     _fix_term(data.get("contract"))
     if isinstance(data.get("contract"), dict):
         data["contract"]["end_date_derived"] = None  # computed by the pipeline, never read
@@ -1329,7 +1339,7 @@ def read_stamp(*, max_pages: int | None = None) -> str:
     return (
         f"{READ_SYSTEM}\x00{KEY_FIELDS_SYSTEM}\x00{vision_model()}\x00{s.gpt_vision_chunk_pages}\x00{max_pages or 0}"
         f"\x00img{s.gpt_vision_render_dpi}\x00passes{s.gpt_vision_passes}/{s.gpt_vision_consensus_max_pages}"
-        f"\x00verify{int(s.gpt_vision_verify)}\x00text{int(s.gpt_vision_text_layer)}\x00readhint1"
+        f"\x00verify{int(s.gpt_vision_verify)}\x00text{int(s.gpt_vision_text_layer)}\x00readhint1\x00value2"
     )
 
 

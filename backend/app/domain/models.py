@@ -270,6 +270,10 @@ class ContractDoc(BaseModel):
     end_date: str = ""  # contractual completion / delivery date (printed, or derived — see end_date_derived)
     value_base: float = 0.0  # contract value EXCLUDING VAT
     value_with_vat: float = 0.0  # as printed INCLUDING VAT, when the contract prints it; 0 = not printed
+    # The client's contracts print ONE figure, VAT-inclusive (article 4: وتشمل
+    # كافة الرسوم والضرائب بما في ذلك ضريبة القيمة المضافة); the base is then
+    # computed at the statutory 15% and flagged here, never read.
+    value_base_derived: bool = False
     penalty_terms: list[PenaltyTerm] = Field(default_factory=list)
     term: ContractTerm | None = None  # the duration clause, when the contract states its term as a period
     end_date_derived: EndDateDerivation | None = None  # set when end_date was computed, never when printed
