@@ -12,6 +12,14 @@ matching ladder), with one simplification: pages are always rasterized with
 PDFium before the CU call. That gives a single code path for scanned, rotated
 and digital pages alike — PDFium applies the page's /Rotate exactly like the
 viewer's pdf.js does, so the fractions line up on screen by construction.
+The render is clamped to CU's image limits (a scanner that writes its page
+at sensor size overshoots 10000 px at 200 dpi).
+
+The normalisation is the shared one of extraction/textnorm.py — the same
+folds the text-layer witness applies and the viewer mirrors in
+ui/src/lib/textmatch.ts — and a date value is searched in every form a page
+prints it (extraction/dates.py: 01/01/2025, 2025/1/1, ١/١/٢٠٢٥م, 1 يناير
+2025, the Hijri date), never by its year alone.
 
 Cost is bounded two ways: CU runs at most once per (document content, page) —
 the layout is cached on disk keyed by the file's content hash, and documents
@@ -29,12 +37,13 @@ import hashlib
 import json
 import logging
 import re
-import unicodedata
 from pathlib import Path
 from typing import Any
 
 from app.core.config import get_settings
+from app.services.extraction.dates import is_date_like, printed_forms
 from app.services.extraction.pdfium_lock import PDFIUM_LOCK
+from app.services.extraction.textnorm import fold_digits, fold_letters, strip_invisible
 
 logger = logging.getLogger(__name__)
 
@@ -46,28 +55,19 @@ _IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".tif", ".tiff", ".bmp", ".webp"}
 # Non-literal field values (normalised) that never correspond to page text.
 _NON_LITERAL = {"yes", "no", "true", "false", "n/a", "na", "none", "unknown"}
 
-_AR_DIGITS = str.maketrans("٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹", "01234567890123456789")
-# Arabic letter variants that carry the same letter for matching (NFKC does not
-# unify these): Persian kaf/yeh, hamza'd alef forms. Yeh-maqsura is deliberately
-# NOT folded — it changes real words (على/علي).
-_AR_LETTERS = str.maketrans("کیأإآٱ", "كياااا")
-# tatweel/kashida + harakat + superscript alef
-_MARKS = re.compile(r"[ـً-ْٰ]")
-
 
 def _norm(s: str) -> str:
-    """Normalise for matching — mirrors the viewer's client-side normaliser:
-    Arabic-Indic digits → ASCII; in-number separators dropped; NFKC; Perso-
-    Arabic letter variants unified; tatweel/harakat dropped; whitespace removed
-    (CU emits per-word tokens); lower-cased."""
-    s = (s or "").translate(_AR_DIGITS).replace("٬", ",").replace("٫", ".")
+    """Normalise for matching — the shared folds of extraction/textnorm.py
+    (digits, invisible format characters, NFKC, letter variants, marks),
+    mirrored by the viewer's client-side normaliser; then in-number
+    separators dropped and whitespace removed (CU emits per-word tokens);
+    lower-cased."""
+    s = strip_invisible(fold_digits(s))
     # A thousands separator is a comma/space followed by EXACTLY three digits
     # ("23,115,000" → "23115000"); a decimal comma ("2,50") stays, so the
     # printed 2,50% can match 2.50%.
     s = re.sub(r"(?<=\d)[,\s](?=\d{3}(?!\d))", "", s)
-    s = unicodedata.normalize("NFKC", s)
-    s = s.translate(_AR_LETTERS)
-    s = _MARKS.sub("", s)
+    s = fold_letters(s)
     s = re.sub(r"\s+", "", s)
     return s.lower()
 
@@ -83,10 +83,32 @@ def _parse_source(src: str) -> list[tuple[float, float]]:
     return [(coords[i], coords[i + 1]) for i in range(0, len(coords) - 1, 2)]
 
 
+# CU rejects an image over 10000 px on a side (and under 50). A scanner that
+# writes its page at the sensor's size in points renders past that at 200
+# dpi — the client's commencement minutes came out 6863x10174 — and the
+# locate failed before matching anything.
+_CU_MAX_SIDE = 9500
+_CU_MIN_SIDE = 50
+
+
+def render_scale(width_pt: float, height_pt: float, dpi: int = 200) -> float:
+    """The PDFium scale (pixels per point) that renders a page at `dpi`
+    within CU's image-dimension limits."""
+    scale = dpi / 72.0
+    longest = max(width_pt, height_pt, 1.0)
+    if longest * scale > _CU_MAX_SIDE:
+        scale = _CU_MAX_SIDE / longest
+    shortest = max(min(width_pt, height_pt), 1.0)
+    if shortest * scale < _CU_MIN_SIDE:
+        scale = _CU_MIN_SIDE / shortest
+    return scale
+
+
 def _render_page_png(doc_path: Path, page: int, dpi: int = 200) -> bytes:
     """Rasterize one 1-based PDF page to PNG with PDFium. The render applies
     the page's /Rotate flag — the same view pdf.js shows — so CU's polygons
-    come back in the on-screen coordinate space."""
+    come back in the on-screen coordinate space (fractions, so the clamped
+    scale of an oversized scan changes nothing on screen)."""
     import io
 
     import pypdfium2 as pdfium
@@ -96,7 +118,8 @@ def _render_page_png(doc_path: Path, page: int, dpi: int = 200) -> bytes:
         try:
             pg = pdf[page - 1]
             try:
-                bitmap = pg.render(scale=dpi / 72.0)
+                w, h = pg.get_size()
+                bitmap = pg.render(scale=render_scale(w, h, dpi))
                 img = bitmap.to_pil()
                 bitmap.close()
             finally:
@@ -229,21 +252,22 @@ def _is_numeric(needle: str) -> bool:
 
 def _on_digit_boundary(norm: str, owner: list[int], idx: int, end: int, *, allow_fraction: bool = False) -> bool:
     """A number must be the WHOLE printed number: "89.9" is not inside "189.9"
-    or "89.95", and item "2.14" is not inside clause "3.2.14" or "2.14.1"
-    (a separator + digit on either side continues the number). Only text of
-    the SAME item counts — items are flattened without separators, so the
-    previous word's last digit must not veto a match."""
+    or "89.95", item "2.14" is not inside clause "3.2.14" or "2.14.1", and
+    "2025" is not inside the date "01/01/2025" (a separator + digit on
+    either side continues the number). Only text of the SAME item counts —
+    items are flattened without separators, so the previous word's last
+    digit must not veto a match."""
     if idx > 0 and owner[idx - 1] == owner[idx]:
         if norm[idx - 1].isdigit():
             return False
-        if norm[idx - 1] in "./" and idx > 1 and owner[idx - 2] == owner[idx] and norm[idx - 2].isdigit():
+        if norm[idx - 1] in "./-" and idx > 1 and owner[idx - 2] == owner[idx] and norm[idx - 2].isdigit():
             return False
     if end < len(norm) and owner[end] == owner[end - 1]:
         if norm[end].isdigit():
             return False
         # An integer digit run may continue into a fraction ("7017614" in
         # "7017614.10"); an exact needle may not ("2.14" in "2.14.1").
-        if not allow_fraction and norm[end] in "./" and end + 1 < len(norm) and owner[end + 1] == owner[end - 1] and norm[end + 1].isdigit():
+        if not allow_fraction and norm[end] in "./-" and end + 1 < len(norm) and owner[end + 1] == owner[end - 1] and norm[end + 1].isdigit():
             return False
     return True
 
@@ -291,8 +315,12 @@ _MONEY_WORDS = re.compile(r"\b(sar|usd|eur|gbp|aed|ريال|درهم|دولار|
 
 def _value_digits(value: str) -> str:
     """Significant integer digits of a numeric value ("SAR 7,017,614.10" →
-    "7017614"), or "" when the value isn't essentially a number."""
+    "7017614"), or "" when the value isn't essentially a number. A date is
+    not an amount: its "integer run" would be the year, which matches any
+    "2025" on the page — dates are found by their printed forms instead."""
     s = str(value or "")
+    if is_date_like(s):
+        return ""
     residue = _MONEY_WORDS.sub("", s)
     residue = re.sub(r"[\d\s.,/:%٬٫\-()]+", "", residue)
     if len(residue) > 2:  # substantial non-numeric text ⇒ not an amount
@@ -392,14 +420,21 @@ def _decimal_comma(value: str) -> str | None:
 
 def _needles(values: list[str]) -> list[str]:
     """Normalised search forms of the values, in priority order: as given,
+    then — for a date — every rendering a page prints (01/01/2025,
+    2025/1/1, 1 يناير 2025, the Hijri date…; see extraction/dates.py),
     then the RTL percent form ("28%" printed "%28"), then the decimal-comma
     form ("2.50%" printed "2,50%")."""
-    forms: list[str] = list(values)
+    forms: list[str] = []
+    for v in values:
+        forms.append(v)
+        forms.extend(printed_forms(v))
     for v in values:
         swapped = _rtl_percent(v)
         if swapped:
             forms.append(swapped)
     for v in list(forms):
+        if is_date_like(v):
+            continue  # "01.01.2025" is not a decimal
         comma = _decimal_comma(v)
         if comma:
             forms.append(comma)

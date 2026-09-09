@@ -389,12 +389,17 @@ export function FindingCard({
       const entry = leaf.siblings
       const index = docEntryIndex(entry)
       if (index === -1) return
+      // A term-clause row carries the clause verbatim: it anchors the other
+      // leaves of the row ("18" months lands on the clause's 18, not a page
+      // number) and is what the OCR-locate finds on a scanned contract.
+      const clause = typeof entry["clause_text"] === "string" ? entry["clause_text"] : ""
       openDocument({
         claimId: claim.id,
         index,
         fileName: String(entry["file"]),
         page: Number(entry["page"]) || undefined,
         highlight: String(leaf.value),
+        highlightExtra: clause && clause !== String(leaf.value) ? clause : undefined,
         fieldName: `${pick(finding.title_en, finding.title_ar)} — ${humanPath(leaf.path, leaf.siblings)}`,
       })
       return

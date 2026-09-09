@@ -123,3 +123,69 @@ def test_document_search_prefers_value_then_also_on_cited_page_only(monkeypatch)
     assert r["found"] and r["page"] == 6
     r = loc.locate_value_in_document(doc, 3, ["55.5"], also=["2.14"], max_scan_pages=3)
     assert not r["found"] and r["page"] == 3
+
+
+# ── dates: the page prints 01/01/2025, the evidence says 2025-01-01 ──────────
+
+
+def test_date_value_is_found_in_every_printed_convention():
+    iso = ["2025-01-01"]
+    assert _find_value(_layout("تاريخ", "01/01/2025", "م"), iso, anchor=None) == [_items("x", "01/01/2025")[1]["poly"]]
+    assert _find_value(_layout("التاريخ:", "٠١/٠١/٢٠٢٥"), iso, anchor=None)
+    assert _find_value(_layout("بتاريخ", "2025/1/1", "م"), iso, anchor=None)
+    assert _find_value(_layout("م2025/01/01"), iso, anchor=None)  # the Gregorian marker glued on
+    assert _find_value(_layout("01-01-2025"), iso, anchor=None)
+    assert _find_value(_layout("1", "يناير", "2025"), iso, anchor=None)  # CU splits the words; flattened they meet
+    assert _find_value(_layout("1", "January", "2025"), iso, anchor=None)
+    assert _find_value(_layout("الموافق", "1446/07/01", "هـ"), iso, anchor=None)  # the Hijri date only
+    assert _find_value(_layout("بتاريخ", "١٤٤٦/٧/١هـ"), iso, anchor=None)
+    # month-first (the D365 completion certificate): 1 July prints 07/01/2026
+    assert _find_value(_layout("11/11/2024", "07/01/2026"), ["2026-07-01"], anchor=None) == [_items("x", "07/01/2026")[1]["poly"]]
+
+
+def test_date_is_never_matched_by_its_year_alone():
+    from app.services.extraction.locate import _value_digits
+
+    assert _value_digits("2025-01-01") == ""
+    # a page with the year in a reference number and another date: no hit
+    assert _find_value(_layout("رقم", "2025-4471", "بتاريخ", "15/03/2025"), ["2025-01-01"], anchor=None) == []
+    # "2025" as a value still matches a standalone year, not the year inside a date
+    assert not _match_all(_items("15/03/2025"), "2025")
+    assert _match_all(_items("سنة", "2025"), "2025")
+
+
+def test_invisible_format_characters_do_not_break_a_match():
+    # a born-digital Arabic PDF wraps the date in bidi marks; the OCR never does
+    assert _norm("01\u200f/\u200f01\u200f/\u200f2025") == "01/01/2025"
+    assert _find_value(_layout("01/01/2025"), ["2025\u200e-01-01"], anchor=None)
+
+
+def test_long_clause_text_is_found_by_its_words_when_ocr_is_imperfect():
+    clause = "مدة العقد ثمانية عشر شهراً تبدأ من تاريخ محضر بدء الأعمال"
+    words = _items("5-", "مدة", "العقد", "ثمانية", "عشر", "شهرا", "تبدا", "من", "تاريخ", "محضر", "بدء", "الاعمال", ".")
+    hit = _find_value({"w": 1, "h": 1, "words": words, "lines": []}, [clause], anchor=None)
+    assert hit and hit[0] == words[1]["poly"] and hit[-1] == words[11]["poly"]
+
+
+def test_render_scale_keeps_an_oversized_scan_within_cu_limits(tmp_path):
+    """A scanner that writes its page at sensor size (2471 x 3663 pt: the
+    client's commencement minutes) renders to 6863 x 10174 px at 200 dpi —
+    over CU's 10000 px limit, and the locate failed before matching."""
+    from app.services.extraction.locate import _CU_MAX_SIDE, _render_page_png, render_scale
+
+    assert render_scale(595, 842) == 200 / 72.0  # A4 untouched
+    assert 3663 * render_scale(2471, 3663) <= _CU_MAX_SIDE
+    assert 10 * render_scale(10, 10) >= 50
+
+    import io
+
+    import pypdfium2 as pdfium
+    from PIL import Image
+
+    pdf = pdfium.PdfDocument.new()
+    pdf.new_page(2471, 3663)
+    path = tmp_path / "scan.pdf"
+    pdf.save(path)
+    png = _render_page_png(path, 1)
+    w, h = Image.open(io.BytesIO(png)).size
+    assert max(w, h) <= _CU_MAX_SIDE and min(w, h) >= 50

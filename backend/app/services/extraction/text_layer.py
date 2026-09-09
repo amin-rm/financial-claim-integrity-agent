@@ -38,10 +38,11 @@ from pathlib import Path
 from typing import Any
 
 from app.services.extraction.pdfium_lock import PDFIUM_LOCK
+from app.services.extraction.textnorm import AR_DIGITS, fold_digits, strip_invisible
 
 logger = logging.getLogger(__name__)
 
-_AR_DIGITS = str.maketrans("٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹٫", "01234567890123456789.")
+_AR_DIGITS = AR_DIGITS
 _DIGIT_RUN = re.compile(r"\d+")
 _NUM_TOKEN = re.compile(r"(?<![\d.])\d+(?:\.\d+)?(?![\d.])")
 # Comma / thin- or narrow-nbsp / Arabic thousands separator (never a plain
@@ -113,10 +114,13 @@ def _is_arabic_mark(c: str) -> bool:
 
 def normalize(s: str) -> str:
     """Matching form: Arabic-Indic digits → ASCII, Arabic decimal separator →
-    ".", presentation forms folded (NFKC), tatweel/harakat dropped, thousands
+    ".", invisible format characters (bidi marks, zero-width joiners) dropped,
+    presentation forms folded (NFKC), tatweel/harakat dropped, thousands
     separators dropped, lower-cased, whitespace collapsed. Digits and their
-    order are the only thing that survives intact — which is the point."""
-    s = (s or "").translate(_AR_DIGITS)
+    order are the only thing that survives intact — which is the point. The
+    folds are the shared ones of extraction/textnorm.py, so what this
+    witness confirms the OCR locate and the viewer can find too."""
+    s = strip_invisible(fold_digits(s))
     s = unicodedata.normalize("NFKC", s)
     s = "".join(c for c in s if not _is_arabic_mark(c))
     s = _THOUSANDS.sub("", s)

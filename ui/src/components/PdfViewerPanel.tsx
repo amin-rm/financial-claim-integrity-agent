@@ -15,15 +15,20 @@ import "react-pdf/dist/Page/AnnotationLayer.css"
 
 import { useLang } from "@/lib/i18n"
 import { claimFileUrl, locateInDocument, type LocatePoint } from "@/lib/api"
+import { buildRawList, matchPage, needles, orderedSpans, type PageMatch, type TextItem } from "@/lib/textmatch"
 import { usePdfViewer, type PdfViewRequest } from "@/components/PdfViewerContext"
 
 /**
  * Embedded document reader with value highlighting, ported from the
- * prequalification agent's PdfViewerPanel (its proven normalization +
- * text-layer matching), INCLUDING the Azure-CU polygon fallback: when the
- * text layer can't be matched — scanned contracts, rotated BoQ tables — the
- * server OCR-locates the value and the viewer draws its word polygons over
- * the rendered page.
+ * prequalification agent's PdfViewerPanel, INCLUDING the Azure-CU polygon
+ * fallback: when the text layer can't be matched — scanned contracts,
+ * rotated BoQ tables — the server OCR-locates the value and the viewer draws
+ * its word polygons over the rendered page.
+ *
+ * The text-layer match runs on the WHOLE page flattened (lib/textmatch.ts —
+ * the same normalisation and boundary rules the server applies to OCR
+ * words): pdf.js splits a printed "18-06-2026" into five items, and a value
+ * that spans items must still be found and marked across them.
  */
 
 // pdf.js parses/renders off the main thread; Vite bundles the shipped worker.
@@ -31,146 +36,6 @@ pdfjs.GlobalWorkerOptions.workerSrc = new URL(
   "pdfjs-dist/build/pdf.worker.min.mjs",
   import.meta.url
 ).toString()
-
-// Fold Arabic-Indic / Persian digits to ASCII so an extracted "178250" matches
-// the "١٧٨٢٥٠" actually printed. Char-for-char, so match indexes map back.
-const AR_DIGITS: Record<string, string> = {
-  "٠": "0", "١": "1", "٢": "2", "٣": "3", "٤": "4",
-  "٥": "5", "٦": "6", "٧": "7", "٨": "8", "٩": "9",
-  "۰": "0", "۱": "1", "۲": "2", "۳": "3", "۴": "4",
-  "۵": "5", "۶": "6", "۷": "7", "۸": "8", "۹": "9",
-}
-
-function foldChar(c: string | undefined): string {
-  return c == null ? "" : (AR_DIGITS[c] ?? c)
-}
-
-function isDigit(c: string): boolean {
-  return c >= "0" && c <= "9"
-}
-
-// Tatweel/kashida + harakat + superscript alef: decorative for matching.
-function isArabicMark(c: string): boolean {
-  const cp = c.codePointAt(0) ?? 0
-  return cp === 0x0640 || (cp >= 0x064b && cp <= 0x0652) || cp === 0x0670
-}
-
-// A thousands separator is a comma/space between a digit and EXACTLY three
-// digits ("63,333.33" → "63333.33"); a decimal comma ("2,50") stays, so the
-// printed 2,50% can match the 2.50% candidate. Mirrors the server's _norm.
-function isThousandsSep(s: string, i: number): boolean {
-  const folded = foldChar(s[i])
-  if (folded !== "," && folded !== " " && folded !== "٬") return false
-  if (!isDigit(foldChar(s[i - 1]))) return false
-  for (let k = 1; k <= 3; k++) if (!isDigit(foldChar(s[i + k]))) return false
-  return !isDigit(foldChar(s[i + 4]))
-}
-
-// Normalise for matching while keeping a map back to the ORIGINAL string:
-// Arabic-Indic digits → ASCII, the Arabic decimal separator → ".",
-// presentation forms → base letters (NFKC), tatweel/harakat dropped,
-// thousands separators dropped. map[k] = source index of norm char k.
-function normalizeWithMap(s: string): { norm: string; map: number[] } {
-  let norm = ""
-  const map: number[] = []
-  for (let i = 0; i < s.length; i++) {
-    if (isThousandsSep(s, i)) continue
-    const folded = foldChar(s[i]) === "٫" ? "." : foldChar(s[i])
-    for (const c of folded.normalize("NFKC")) {
-      if (isArabicMark(c)) continue
-      norm += c
-      map.push(i)
-    }
-  }
-  return { norm: norm.toLowerCase(), map }
-}
-
-function normalize(s: string): string {
-  return normalizeWithMap(s).norm
-}
-
-// Parse "YYYY-MM-DD" / "D/M/Y" style dates into components, else null.
-function parseDate(value: string): { y: number; m: number; d: number } | null {
-  const s = value.trim()
-  let mt = s.match(/^(\d{4})-(\d{1,2})-(\d{1,2})$/)
-  if (mt) return { y: +mt[1], m: +mt[2], d: +mt[3] }
-  mt = s.match(/^(\d{1,2})[/.-](\d{1,2})[/.-](\d{4})$/)
-  if (mt) return { y: +mt[3], m: +mt[2], d: +mt[1] }
-  return null
-}
-
-// Candidate printed forms of a date — documents render the same date many ways.
-function dateVariants(value: string): string[] {
-  const p = parseDate(value)
-  if (!p) return []
-  const { y, m, d } = p
-  if (m < 1 || m > 12 || d < 1 || d > 31) return []
-  const dd = String(d).padStart(2, "0")
-  const mm = String(m).padStart(2, "0")
-  const out: string[] = []
-  for (const s of ["/", "-", ".", " "]) {
-    out.push(`${dd}${s}${mm}${s}${y}`, `${d}${s}${m}${s}${y}`)
-    out.push(`${y}${s}${mm}${s}${dd}`, `${y}${s}${m}${s}${d}`, `${mm}${s}${dd}${s}${y}`)
-  }
-  return out
-}
-
-// Candidate printed forms of ONE value: itself, date variants, and — for a
-// numeric value — the 2-decimal money rendering ("55000" also tries
-// "55000.00", matching the printed "55,000.00" after normalization).
-function rawCandidates(raw: string): string[] {
-  const v = (raw ?? "").trim()
-  if (!v) return []
-  const out = [v, ...dateVariants(v)]
-  const n = Number(v.replace(/,/g, ""))
-  if (Number.isFinite(n) && /^[\d.,]+$/.test(v)) {
-    out.push(n.toFixed(2), String(n))
-  }
-  // Decimal-comma printing ("2.50" → "2,50"); not for a 3-digit fraction,
-  // which would read as a thousand.
-  for (const c of [...out]) {
-    if (/\d\.\d/.test(c) && !/\d\.\d{3}(?!\d)/.test(c)) out.push(c.replace(/(\d)\.(?=\d)/g, "$1,"))
-  }
-  return out
-}
-
-// Boolean / derived values are never literal page text — don't highlight them.
-const NON_LITERAL = new Set(["yes", "no", "true", "false", "n/a", "na", "none", "unknown", "null"])
-
-function buildRawList(value?: string, also?: string[]): string[] {
-  const v = (value ?? "").trim().toLowerCase()
-  const items = NON_LITERAL.has(v) ? [] : rawCandidates(value ?? "")
-  for (const term of also ?? []) items.push(...rawCandidates(term))
-  return Array.from(new Set(items.filter(Boolean)))
-}
-
-const NUMERIC_CAND = /^[\d.,:/%\-()]+$/
-
-// A number must be the WHOLE printed number: "89.9" is not inside "189.9" or
-// "89.95", and item "2.14" is not inside clause "3.2.14" or "2.14.1" (a
-// separator + digit on either side continues the number). Short text
-// candidates ("na") need a word boundary.
-function boundaryOk(norm: string, idx: number, cand: string): boolean {
-  const end = idx + cand.length
-  const before = idx > 0 ? norm[idx - 1] : ""
-  const after = end < norm.length ? norm[end] : ""
-  if (NUMERIC_CAND.test(cand) && /\d/.test(cand)) {
-    if (isDigit(before) || isDigit(after)) return false
-    if (/[./]/.test(before) && idx > 1 && isDigit(norm[idx - 2])) return false
-    if (/[./]/.test(after) && end + 1 < norm.length && isDigit(norm[end + 1])) return false
-    return true
-  }
-  if (cand.length >= 4) return true
-  const alnum = (c: string) => /[a-z0-9؀-ۿ]/i.test(c)
-  return !alnum(before) && !alnum(after)
-}
-
-// First occurrence of `cand` in `norm` that sits on a proper boundary, else -1.
-function findBounded(norm: string, cand: string): number {
-  let idx = norm.indexOf(cand)
-  while (idx !== -1 && !boundaryOk(norm, idx, cand)) idx = norm.indexOf(cand, idx + 1)
-  return idx
-}
 
 function escapeHtml(s: string): string {
   return s.replace(
@@ -198,21 +63,22 @@ type PdfProxy = {
   getPage: (n: number) => Promise<{ getTextContent: () => Promise<{ items: Array<{ str?: string }> }> }>
 }
 
-// Scan every page's text for the first candidate and return its 1-based page.
-async function findCandidatePage(
-  pdf: PdfProxy,
-  candidates: string[],
-  skipPage: number
-): Promise<number | null> {
+// The page's text items as the matcher wants them: index in pdf.js's full
+// item list (react-pdf hands the renderer that index), text or "" for a
+// marked-content item.
+async function pageItems(pdf: PdfProxy, page: number): Promise<TextItem[]> {
+  const tc = await (await pdf.getPage(page)).getTextContent()
+  return tc.items.map((it, index) => ({ index, str: typeof it.str === "string" ? it.str : "" }))
+}
+
+// Scan every page's text for the value and return its 1-based page.
+async function findCandidatePage(pdf: PdfProxy, candidates: string[], skipPage: number): Promise<number | null> {
   const terms = candidates.filter((c) => c.length >= 4)
   if (!terms.length) return null
   for (let i = 1; i <= pdf.numPages; i++) {
     if (i === skipPage) continue
     try {
-      const page = await pdf.getPage(i)
-      const tc = await page.getTextContent()
-      const text = normalize(tc.items.map((it) => it.str ?? "").join(" "))
-      if (terms.some((c) => findBounded(text, c) !== -1)) return i
+      if (matchPage(await pageItems(pdf, i), terms).found) return i
     } catch {
       /* skip unreadable page */
     }
@@ -338,46 +204,61 @@ function PdfReader({ request }: { request: PdfViewRequest }) {
     () => (request.highlightExtra?.trim() ? [request.highlightExtra.trim()] : []),
     [request.highlightExtra]
   )
-  const primaryCandidates = React.useMemo(
-    () => Array.from(new Set(rawList.map((c) => normalize(c)).filter(Boolean))),
-    [rawList]
-  )
+  const primaryCandidates = React.useMemo(() => needles(rawList), [rawList])
   const alsoCandidates = React.useMemo(
-    () =>
-      Array.from(new Set(alsoRawList.map((c) => normalize(c)).filter(Boolean))).filter(
-        (c) => !primaryCandidates.includes(c)
-      ),
+    () => needles(alsoRawList).filter((c) => !primaryCandidates.includes(c)),
     [alsoRawList, primaryCandidates]
   )
-  const candidates = React.useMemo(() => [...primaryCandidates, ...alsoCandidates], [primaryCandidates, alsoCandidates])
 
-  // Wrap the value in a <mark> inside each text-layer item; matching runs on
-  // the normalised copy, then maps back so the ORIGINAL printed text (commas,
-  // Arabic digits) is what gets highlighted. The value gets the strong mark
-  // (.cia-pdf-hit); row context a faint one (.cia-pdf-also).
+  // The match pass for the page on show: the page's text items flattened and
+  // searched as one string (lib/textmatch.ts), giving the slices of each
+  // item to mark. Runs whenever the page or the candidates change; the text
+  // layer re-renders once it lands (the renderer below is keyed on it).
+  const [pageMatch, setPageMatch] = React.useState<(PageMatch & { page: number }) | null>(null)
+  React.useEffect(() => {
+    const pdf = pdfRef.current
+    if (!pdf || !numPages) return
+    if (!primaryCandidates.length && !alsoCandidates.length) {
+      setPageMatch({ page: pageNum, spans: new Map(), found: false })
+      return
+    }
+    let cancelled = false
+    pageItems(pdf, pageNum)
+      .then((items) => {
+        if (!cancelled) setPageMatch({ page: pageNum, ...matchPage(items, primaryCandidates, alsoCandidates) })
+      })
+      .catch(() => {
+        if (!cancelled) setPageMatch({ page: pageNum, spans: new Map(), found: false })
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [numPages, pageNum, primaryCandidates, alsoCandidates])
+
+  // Wrap each marked slice of a text-layer item in a <mark>; the slices are
+  // in the ORIGINAL printed text (commas, Arabic digits), mapped back from the
+  // normalised match. The value gets the strong mark (.cia-pdf-hit); row
+  // context a faint one (.cia-pdf-also).
   const textRenderer = React.useCallback(
-    (item: { str: string }) => {
-      if (!candidates.length) return escapeHtml(item.str)
-      const { norm, map } = normalizeWithMap(item.str)
-      for (const cand of candidates) {
-        const idx = findBounded(norm, cand)
-        if (idx === -1) continue
-        const primary = primaryCandidates.includes(cand)
-        const start = map[idx]
-        const end = (map[idx + cand.length - 1] ?? item.str.length - 1) + 1
+    ({ str, itemIndex }: { str: string; itemIndex: number }) => {
+      const spans = pageMatch?.page === pageNum ? orderedSpans(pageMatch.spans.get(itemIndex)) : []
+      if (!spans.length) return escapeHtml(str)
+      let html = ""
+      let at = 0
+      for (const sp of spans) {
         // Text layer glyphs are transparent over the canvas — the mark's text
         // must stay transparent too, leaving only the tinted background.
-        const cls = primary ? "cia-pdf-hit" : "cia-pdf-also"
-        const bg = primary ? "rgba(250,204,21,0.55)" : "rgba(250,204,21,0.18)"
-        return (
-          `${escapeHtml(item.str.slice(0, start))}` +
+        const cls = sp.primary ? "cia-pdf-hit" : "cia-pdf-also"
+        const bg = sp.primary ? "rgba(250,204,21,0.55)" : "rgba(250,204,21,0.18)"
+        html +=
+          escapeHtml(str.slice(at, sp.start)) +
           `<mark class="${cls}" style="color:transparent;background-color:${bg};border-radius:2px;">` +
-          `${escapeHtml(item.str.slice(start, end))}</mark>${escapeHtml(item.str.slice(end))}`
-        )
+          `${escapeHtml(str.slice(sp.start, sp.end))}</mark>`
+        at = sp.end
       }
-      return escapeHtml(item.str)
+      return html + escapeHtml(str.slice(at))
     },
-    [candidates, primaryCandidates]
+    [pageMatch, pageNum]
   )
 
   // Server OCR-locate: ask CU for the value's polygons, jumping to the page it
@@ -404,19 +285,22 @@ function PdfReader({ request }: { request: PdfViewRequest }) {
   // rest of the document for the value's page and jump there; else fall back
   // to server OCR-locate (scanned pages have an empty text layer).
   const onTextLayer = React.useCallback(() => {
+    // The match pass for this page has not landed yet: its arrival re-renders
+    // the text layer and brings us back here.
+    if (pageMatch?.page !== pageNum) return
     const hit = scrollRef.current?.querySelector(".cia-pdf-hit")
     if (hit) {
       hit.scrollIntoView({ block: "center", behavior: "smooth" })
       return
     }
-    if (!candidates.length && !anchorList.length) return
+    if (!primaryCandidates.length && !alsoCandidates.length && !anchorList.length) return
     // The value is not in this page's text layer. Search the rest of the
     // document for THE VALUE only (never for the item code — that is how the
     // reader once landed on an unrelated clause), else OCR-locate it here.
     if (primaryCandidates.length && !docSearched.current && pdfRef.current) {
       docSearched.current = true
       findCandidatePage(pdfRef.current, primaryCandidates, pageNum).then((found) => {
-        if (found) setPageNum(found) // re-render → textRenderer highlights there
+        if (found) setPageNum(found) // re-render → the match pass marks it there
         else runCuFallback()
       })
       return
@@ -425,7 +309,7 @@ function PdfReader({ request }: { request: PdfViewRequest }) {
     // for the value itself (a garbled digit run in the text layer).
     scrollRef.current?.querySelector(".cia-pdf-also")?.scrollIntoView({ block: "center", behavior: "smooth" })
     runCuFallback()
-  }, [candidates, anchorList, primaryCandidates, pageNum, runCuFallback])
+  }, [pageMatch, pageNum, primaryCandidates, alsoCandidates, anchorList, runCuFallback])
 
   // Bring the CU highlight into view once it arrives.
   React.useEffect(() => {
