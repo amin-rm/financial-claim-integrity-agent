@@ -38,13 +38,6 @@ rules:
     severity: fail
     source: { doc: ZATCA e-invoicing, ref: seller identification }
 
-  - id: prefinance.vendor_name_consistent
-    title_en: Vendor name consistent across file, claim and invoice
-    title_ar: اتساق اسم المنشأة بين الملف والمطالبة والفاتورة
-    check: attachment_vendor_name_consistent
-    severity: warn
-    source: { doc: SP-01-04-05-02, ref: step 6 }
-
   - id: prefinance.identifier_format
     title_en: CR / VAT numbers read in the official format
     title_ar: أرقام السجل التجاري والأرقام الضريبية بالصيغة النظامية
