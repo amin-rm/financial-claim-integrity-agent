@@ -106,16 +106,45 @@ def test_scan_witness_uses_page_ocr_and_stops_once_placed(monkeypatch):
 
     monkeypatch.setattr(locate, "page_text", fake_page_text)
     # ٢ read as ٧: the printed number is the one thing that close in the OCR
-    out = attachments._scan_witness(Path("cr.pdf"), 2, 3, {"cr_number": "1010724631", "issue_date": "1446/06/20"})
+    out, status = attachments._scan_witness(Path("cr.pdf"), 2, 3, {"cr_number": "1010724631", "issue_date": "1446/06/20"})
     assert out["cr_number"] == "1010204631" and out["issue_date"] == "1446/06/20"
+    assert status == {"cr_number": "corrected", "issue_date": "unconfirmed"}  # a Hijri date is never witnessed
     # a correct read is confirmed on the cited page alone — no neighbour OCR
     calls.clear()
-    out = attachments._scan_witness(Path("cr.pdf"), 2, 3, {"cr_number": "١٠١٠٢٠٤٦٣١"})
-    assert out["cr_number"] == "١٠١٠٢٠٤٦٣١" and calls == [2]
-    # nothing to witness = no OCR at all
+    out, status = attachments._scan_witness(Path("cr.pdf"), 2, 3, {"cr_number": "١٠١٠٢٠٤٦٣١"})
+    assert out["cr_number"] == "١٠١٠٢٠٤٦٣١" and status == {"cr_number": "printed"} and calls == [2]
+    # the document's own number is witnessed too (the award letter incident)
     calls.clear()
-    assert attachments._scan_witness(Path("cr.pdf"), 2, 3, {"reference_no": "7001188245"}) == {"reference_no": "7001188245"}
+    out, status = attachments._scan_witness(Path("cr.pdf"), 2, 3, {"reference_no": "7001188245"})
+    assert out == {"reference_no": "7001188245"} and status == {"reference_no": "printed"} and calls == [2]
+    # nothing a rule compares = no OCR at all
+    calls.clear()
+    assert attachments._scan_witness(Path("cr.pdf"), 2, 3, {"vendor_name_ar": "شركة"}) == ({"vendor_name_ar": "شركة"}, {})
     assert calls == []
+    # OCR unavailable: the read stands, every compared field unconfirmed
+    monkeypatch.setattr(locate, "page_text", lambda path, page: (_ for _ in ()).throw(RuntimeError("CU not configured")))
+    out, status = attachments._scan_witness(Path("award.pdf"), 1, 1, {"reference_no": "25128643", "contract_no": "RFQ24/117"})
+    assert out == {"reference_no": "25128643", "contract_no": "RFQ24/117"}
+    assert status == {"reference_no": "unconfirmed", "contract_no": "unconfirmed"}
+
+
+def test_scan_witness_settles_the_award_letters_own_number(monkeypatch):
+    """2026-09-08, VRM-900010: the scanned award letter's number was read
+    25128643 where the page prints 25218643 — a transposition nothing
+    witnessed, and the package rule rejected a genuine claim. The letter's
+    page OCR is the witness now, for its number, its tender and its amount."""
+    from pathlib import Path
+
+    from app.services.extraction import attachments, locate
+
+    ocr = "بيان رقم 25218643\nالتاريخ 2024-09-19\nترسية المنافسة RFQ24/117\nبقيمة 8,050,000.00 ريال شامل ضريبة القيمة المضافة\nلمدة 18 شهراً\nص.ب 11437 هاتف 0114455667"
+    monkeypatch.setattr(locate, "page_text", lambda path, page: ocr)
+    fields = {"reference_no": "25128643", "contract_no": "RFQ24/117", "contract_value_with_vat": "8,500,000.00", "issue_date": "2024-09-19", "term_months": "18"}
+    out, status = attachments._scan_witness(Path("award.pdf"), 1, 1, fields)
+    assert out["reference_no"] == "25218643" and status["reference_no"] == "corrected"
+    assert out["contract_value_with_vat"] == "8050000.00" and status["contract_value_with_vat"] == "corrected"
+    assert status["contract_no"] == "printed" and status["issue_date"] == "printed"
+    assert "term_months" not in status and out["term_months"] == "18"
 
 
 def test_contract_package_fields_survive_the_read():

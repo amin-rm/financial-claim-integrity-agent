@@ -41,6 +41,18 @@ rules:
     severity: fail
     source: { doc: SP-01-04-05-02, ref: "required attachments — خطاب الترسية / محضر بدء الأعمال" }
 
+  # The minutes name the award letter they follow. The number drives no
+  # downstream figure — it corroborates the package — so a disagreement is
+  # routed to the reviewer, never a rejection (2026-09-08: a transposed
+  # digit on a scanned letter rejected a genuine claim). Silent unless both
+  # documents are filed and both print the number.
+  - id: boq.contract_package_letter
+    title_en: Commencement minutes cite the filed award letter
+    title_ar: محضر بدء الأعمال يشير إلى خطاب الترسية المرفق
+    check: minutes_cite_filed_letter
+    severity: warn
+    source: { doc: SP-01-04-05-02, ref: "required attachments — خطاب الترسية / محضر بدء الأعمال" }
+
   - id: boq.cumulative_within_contract
     title_en: Cumulative claims within contract value
     title_ar: إجمالي المطالبات ضمن قيمة العقد

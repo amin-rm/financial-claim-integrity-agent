@@ -225,30 +225,118 @@ def _fallback(file_names: list[str]) -> list[DetectedAttachment]:
     return [DetectedAttachment(file_name=n, doc_key=heuristic_doc_key(n)) for n in file_names]
 
 
-def witness_identity_fields(fields: dict[str, str], raw_text: str) -> dict[str, str]:
-    """The invoice reader's text-layer witness, applied to the identity
-    fields: a born-digital certificate carries its digits EXACTLY in the PDF
-    text layer, while the vision read can transpose or drop one — or, in a
-    15-digit VAT number, two. When a read identifier is absent from a usable
-    text layer and exactly ONE token sits a slip away (two digits, for a
-    long number), the printed token replaces the read — silently: the
-    reader getting the digits right, not a finding (see text_layer.py). A
-    falsely attributed CR number is worse than a missing one."""
-    from app.services.extraction.text_layer import contains_identifier, near_identifier, normalize, usable
+# Every field a rule compares against another document, by the kind of
+# witness its digits take. Anything read from a page and NOT in one of these
+# three lists (a vendor name, a Hijri date) is shown on the card but never
+# settled or graded by its witness.
+WITNESS_IDENTIFIERS = ("cr_number", "unified_number", "vat_number", "reference_no", "award_letter_no", "contract_no")
+WITNESS_AMOUNTS = ("contract_value_with_vat",)
+WITNESS_DATES = ("commencement_date", "issue_date", "expiry_date")
+WITNESSED_FIELDS = WITNESS_IDENTIFIERS + WITNESS_AMOUNTS + WITNESS_DATES
 
-    if not raw_text or not usable(raw_text):
-        return fields
-    norm = normalize(raw_text)
+# Per-field witness status recorded on the detection, read by the rules:
+#   printed     — the value, as read, is in the page's text (text layer or OCR)
+#   corrected   — the read was one slip from the ONE printed token; the token won
+#   unconfirmed — no page text, or the read is neither printed nor near one thing
+WITNESS_PRINTED, WITNESS_CORRECTED, WITNESS_UNCONFIRMED = "printed", "corrected", "unconfirmed"
+
+
+def witness_fields(fields: dict[str, str], raw_text: str) -> tuple[dict[str, str], dict[str, str]]:
+    """The invoice reader's text-layer witness, applied to every field a rule
+    will compare: a born-digital document carries its digits EXACTLY in the
+    PDF text layer (a scan: in a deterministic OCR of its page), while the
+    vision read can transpose or drop one — or, in a 15-digit VAT number,
+    two. When a read value is absent from the text and exactly ONE printed
+    token sits a slip away, the printed token replaces the read — silently:
+    the reader getting the digits right, not a finding (see text_layer.py).
+    A value is only ever corrected toward what ITS OWN page prints, never
+    toward another document or the header — a genuine typo on a letter
+    survives here and is the cross-check's to flag. Returns the settled
+    fields and a status per witnessed field (see WITNESS_*); with no usable
+    text every witnessed field is `unconfirmed`, and the rules grade a
+    one-digit disagreement on an unconfirmed value as a question for the
+    reviewer, not as an accusation."""
+    from app.services.extraction import text_layer as tl
+
     out = dict(fields)
-    for key in ("cr_number", "unified_number", "vat_number", "reference_no"):
-        value = out.get(key) or ""
-        if not value or contains_identifier(norm, value):
-            continue
-        alt = near_identifier(norm, value)
+    present = [k for k in WITNESSED_FIELDS if out.get(k)]
+    if not raw_text or not tl.usable(raw_text):
+        return out, {k: WITNESS_UNCONFIRMED for k in present}
+    norm = tl.normalize(raw_text)
+    status: dict[str, str] = {}
+    for key in present:
+        value = out[key]
+        if key in WITNESS_IDENTIFIERS:
+            if tl.contains_identifier(norm, value):
+                status[key] = WITNESS_PRINTED
+                continue
+            alt = tl.near_identifier(norm, value)
+        elif key in WITNESS_AMOUNTS:
+            v = _amount(value)
+            if v <= 0:
+                status[key] = WITNESS_UNCONFIRMED
+                continue
+            if tl.contains_amount(norm, v):
+                status[key] = WITNESS_PRINTED
+                continue
+            cands = tl.near_amounts(norm, v)
+            alt = f"{cands[0]:.2f}" if len(cands) == 1 else None
+        else:
+            alt, printed = _witness_date(raw_text, value)
+            if printed:
+                status[key] = WITNESS_PRINTED
+                continue
         if alt:
-            logger.info("attachment witness: %s %r -> %r (text layer)", key, value, alt)
+            logger.info("attachment witness: %s %r -> %r (page text)", key, value, alt)
             out[key] = alt
-    return out
+            status[key] = WITNESS_CORRECTED
+        else:
+            status[key] = WITNESS_UNCONFIRMED
+    return out, status
+
+
+def witness_identity_fields(fields: dict[str, str], raw_text: str) -> dict[str, str]:
+    """The settled fields alone (see witness_fields)."""
+    return witness_fields(fields, raw_text)[0]
+
+
+def _amount(value: str) -> float:
+    try:
+        return float((value or "").translate(_AR_DIGITS).replace(",", "").replace(" ", "") or 0)
+    except ValueError:
+        return 0.0
+
+
+_AR_DIGITS = str.maketrans("٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹", "01234567890123456789")
+
+
+def _witness_date(raw_text: str, value: str) -> tuple[str | None, bool]:
+    """(correction, printed) for one Gregorian date the reader returned, in
+    ISO or as printed. Printed = the page carries a date with that year and
+    that day/month pair in EITHER order (digits are witnessed here, the
+    print's day/month convention is settled elsewhere). Otherwise the ONE
+    printed Gregorian date whose eight digits are a single slip from the
+    read's is the correction — a year misread, a swapped pair of digits.
+    Nothing near or several near (an issue date is often one digit from the
+    expiry): unconfirmed. Hijri prints (year < 1900) are never touched."""
+    from app.services.extraction import text_layer as tl
+    from app.services.extraction.dates import as_date
+
+    d = as_date(value)
+    if d is None or d.year < 1900:
+        return None, False
+    printed = [p for p in tl.printed_dates(raw_text) if 1900 <= p.y <= 2200]
+    for p in printed:
+        if p.y == d.year and {p.a, p.b} == {d.day, d.month}:
+            return None, True
+    read = f"{d.year:04d}{d.month:02d}{d.day:02d}"
+    cands: set[str] = set()
+    for p in printed:
+        for mo, day in ((p.a, p.b), (p.b, p.a)) if not p.iso else ((p.a, p.b),):
+            iso = tl._iso(p.y, mo, day)
+            if iso and tl.near(iso.replace("-", ""), read):
+                cands.add(iso)
+    return (cands.pop() if len(cands) == 1 else None), False
 
 
 
@@ -312,23 +400,27 @@ def entries_from_raw(raw: Any, file_name: str) -> list[DetectedAttachment]:
     return out
 
 
-def _scan_witness(path: Path, page: int, last_page: int, fields: dict[str, str]) -> dict[str, str]:
-    """A scan has no text layer to witness its identifiers, and a second
-    model read is no witness either — measured on a Ministry of Commerce
+def _scan_witness(path: Path, page: int, last_page: int, fields: dict[str, str]) -> tuple[dict[str, str], dict[str, str]]:
+    """A scan has no text layer to witness its values, and a second model
+    read is no witness either — measured on a Ministry of Commerce
     certificate, a focused re-read turned a CORRECT ١٠١٠٢٠٤٦٣١ into
-    1010724631 (the same ٢/٧ blind spot on thin Arabic-Indic digits). So a
-    scan gets a deterministic OCR of its cited page (Azure CU, cached with
-    the evidence locate's layout) as the text to witness against; a
-    neighbour page joins only while a read identifier is still unplaced —
-    the schema read's page attribution slips by one on a multi-page
-    certificate (QR card, certificate, branches list)."""
-    from app.services.extraction import text_layer
+    1010724631 (the same ٢/٧ blind spot on thin Arabic-Indic digits); and on
+    a scanned award letter the schema read transposed 25218643 into 25128643
+    with nothing to check it against (2026-09-08, a genuine claim rejected).
+    So a scan gets a deterministic OCR of its cited page (Azure CU, cached
+    with the evidence locate's layout — the same page the reviewer's
+    highlight will need, so in steady state the OCR is free) as the text to
+    witness every compared field against; a neighbour page joins only while
+    a value is still unconfirmed — the schema read's page attribution slips
+    by one on a multi-page certificate (QR card, certificate, branches
+    list). OCR unavailable: nothing is changed, every field stays
+    `unconfirmed`, and the rules know it."""
     from app.services.extraction.locate import page_text
 
-    wanted = [fields[k] for k in ("cr_number", "unified_number", "vat_number") if fields.get(k)]
-    if not wanted:
-        return fields
+    if not any(fields.get(k) for k in WITNESSED_FIELDS):
+        return fields, {}
     texts: list[str] = []
+    out, status = witness_fields(fields, "")
     for p in (page, page - 1, page + 1):
         if not 1 <= p <= last_page:
             continue
@@ -337,10 +429,10 @@ def _scan_witness(path: Path, page: int, last_page: int, fields: dict[str, str])
         except Exception:
             logger.warning("scan witness: OCR unavailable for %s p.%d", path.name, p, exc_info=True)
             continue
-        norm = text_layer.normalize("\n".join(texts))
-        if all(text_layer.contains_identifier(norm, v) for v in wanted):
+        out, status = witness_fields(fields, "\n".join(texts))
+        if WITNESS_UNCONFIRMED not in status.values():
             break
-    return witness_identity_fields(fields, "\n".join(texts)) if texts else fields
+    return out, status
 
 
 def _identify_vision(path: Path, client: Any) -> list[DetectedAttachment]:
@@ -357,7 +449,7 @@ def _identify_vision(path: Path, client: Any) -> list[DetectedAttachment]:
     data = path.read_bytes()
     stamp = (
         f"{_VISION_SYSTEM}\x00ocr-witness\x00{vision_model()}\x00{s.gpt_vision_attachment_max_pages}"
-        f"\x00img{s.gpt_vision_render_dpi}\x00w4"
+        f"\x00img{s.gpt_vision_render_dpi}\x00w5"
     )
     cache = _CACHE_DIR / f"{hashlib.sha256(data + stamp.encode('utf-8')).hexdigest()}.json"
     if s.extraction_cache and cache.exists():
@@ -392,9 +484,11 @@ def _identify_vision(path: Path, client: Any) -> list[DetectedAttachment]:
         dets = [DetectedAttachment(file_name=path.name, doc_key=heuristic_doc_key(path.name))]
     for det in dets:
         if hinted:
-            det.fields = witness_identity_fields(det.fields, text)
+            det.fields, det.witness = witness_fields(det.fields, text)
         elif det.page:
-            det.fields = _scan_witness(path, det.page, unit.page_count, det.fields)
+            det.fields, det.witness = _scan_witness(path, det.page, unit.page_count, det.fields)
+        else:
+            det.witness = witness_fields(det.fields, "")[1]
     if s.extraction_cache:
         try:
             _CACHE_DIR.mkdir(parents=True, exist_ok=True)

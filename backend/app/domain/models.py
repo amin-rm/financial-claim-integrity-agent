@@ -308,6 +308,13 @@ class DetectedAttachment(BaseModel):
     doc_key: str  # a prefinance required-attachment key, or "other"
     fields: dict[str, str] = Field(default_factory=dict)  # cr_number, vat_number, ...
     page: int = 0  # 1-based page the identity fields were read from; 0 = unknown
+    # Per-field witness status — "printed" / "corrected" / "unconfirmed" — for
+    # every field a rule compares (extraction/attachments.WITNESSED_FIELDS):
+    # whether the page's own text (text layer, or an OCR of a scan) carries
+    # the digits the reader returned. Absent = unconfirmed: a one-digit
+    # disagreement on such a value is a question for the reviewer, not a
+    # rejection.
+    witness: dict[str, str] = Field(default_factory=dict)
 
 
 class ClaimDocuments(BaseModel):

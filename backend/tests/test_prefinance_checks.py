@@ -286,6 +286,72 @@ def test_new_cr_certificate_links_to_the_zakat_certificate_through_the_unified_n
     assert out.ok is False and "7009999999" in out.detail_en and "Unified national number" in out.detail_en
 
 
+# ── the witness covers every compared field, and says what it found ────────
+
+_LETTER_TEXT = (
+    "خطاب ترسية رقم 25218643\n"
+    "التاريخ 19/09/2024\n"
+    "المنافسة RFQ24/117\n"
+    "القيمة 8,050,000.00 ريال شامل الضريبة\n"
+    "صالحة حتى 2026-12-31\n"
+)
+
+
+def test_witness_reports_a_status_per_compared_field():
+    from app.services.extraction.attachments import witness_fields
+
+    fields = {"reference_no": "25128643", "contract_no": "RFQ24/117", "contract_value_with_vat": "8,500,000.00", "issue_date": "2024-09-19", "term_months": "18", "vendor_name_ar": "شركة"}
+    out, status = witness_fields(fields, _LETTER_TEXT)
+    assert out["reference_no"] == "25218643" and out["contract_value_with_vat"] == "8050000.00"
+    assert status == {"reference_no": "corrected", "contract_no": "printed", "contract_value_with_vat": "corrected", "issue_date": "printed"}
+    # no text: nothing changes, every compared field is unconfirmed, the rest unmentioned
+    out, status = witness_fields(fields, "")
+    assert out == fields and status == {k: "unconfirmed" for k in ("reference_no", "contract_no", "contract_value_with_vat", "issue_date")}
+
+
+def test_witness_settles_a_date_only_toward_the_one_printed_date_a_slip_away():
+    from app.services.extraction.attachments import witness_fields
+
+    # year misread on an expiry the page prints (day-first) — corrected
+    out, status = witness_fields({"expiry_date": "2025-12-31"}, "شهادة رقم 1026118845\nصالحة حتى 31/12/2026\nصدرت 01/01/2026")
+    assert out["expiry_date"] == "2026-12-31" and status["expiry_date"] == "corrected"
+    # the printed date in either order counts as printed — order is settled elsewhere
+    assert witness_fields({"expiry_date": "2026-03-01"}, "01/03/2026 0000 1111 2222")[1] == {"expiry_date": "printed"}
+    # one printed date a slip away, the other two slips: the near one wins
+    out, status = witness_fields({"expiry_date": "2026-06-21"}, "من 2025-06-20 إلى 2026-06-20 . 1234 5678")
+    assert out["expiry_date"] == "2026-06-20" and status["expiry_date"] == "corrected"
+    # two printed dates each one slip away: ambiguous, left alone
+    out, status = witness_fields({"expiry_date": "2026-06-22"}, "من 2026-06-20 إلى 2026-06-25 . 1234 5678")
+    assert out["expiry_date"] == "2026-06-22" and status["expiry_date"] == "unconfirmed"
+    # Hijri prints are never a witness and never corrected
+    assert witness_fields({"expiry_date": "1447-11-20"}, "1447/11/21 1447/11/20 1000 2000")[1] == {"expiry_date": "unconfirmed"}
+
+
+def test_identity_one_slip_apart_on_an_unconfirmed_page_is_a_reading_to_check():
+    slipped = _att("gosi certificate", cr_number="1010123465")  # last two digits swapped, nothing witnessed it
+    claim = _claim([_att("commercial registration", cr_number="1010123456", ) , slipped])
+    claim.documents.detected_attachments[0].witness = {"cr_number": "printed"}
+    out = CHECKS["attachment_identity_consistent"](claim, {})
+    assert out.ok is False and out.severity_override is Severity.warn and "one digit apart" in out.detail_en
+    # both pages print their numbers: two establishments, the accusation stands
+    slipped.witness = {"cr_number": "printed"}
+    out = CHECKS["attachment_identity_consistent"](claim, {})
+    assert out.ok is False and out.severity_override is None
+    # far apart: never softened
+    slipped.fields["cr_number"], slipped.witness = "1010999999", {}
+    assert CHECKS["attachment_identity_consistent"](claim, {}).severity_override is None
+
+
+def test_expired_certificate_whose_date_no_page_confirmed_warns_instead_of_failing():
+    cert = _att("zakat certificate", expiry_date="2026-01-31")
+    claim = _claim([cert], claim_date="2026-06-01")
+    out = CHECKS["attachment_certificates_valid"](claim, {})
+    assert out.ok is False and out.severity_override is Severity.warn and "could not be confirmed" in out.detail_en
+    cert.witness = {"expiry_date": "printed"}
+    out = CHECKS["attachment_certificates_valid"](claim, {})
+    assert out.ok is False and out.severity_override is None and "could not be confirmed" not in out.detail_en
+
+
 def test_identified_document_label_carries_its_type_and_file():
     det = DetectedAttachment(file_name="zakat.pdf", doc_key="zakat certificate", page=1, fields={"expiry_date": "2026-04-30"})
     out = CHECKS["attachment_certificates_valid"](_claim([det], claim_date="2026-06-01"), {})

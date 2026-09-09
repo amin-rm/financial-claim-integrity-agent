@@ -58,6 +58,11 @@ rules:
     severity: fail
     source: { doc: SP-01-04-05-02, ref: "COC fields — قيمة طلب التغيير / قيمة العقد النهائية" }
 
+  # The COC (born-digital, text-layer witnessed) cites the award letter; the
+  # filed letter is usually a scan, witnessed by an OCR of its page. A
+  # one-digit disagreement the letter's page could not confirm is worded as
+  # a reading to verify, not as a wrong document. Warn either way: the
+  # number corroborates, it drives nothing.
   - id: three_way.coc_award_letter
     title_en: COC award letter number matches the filed award letter
     title_ar: رقم خطاب الترسية في المحضر يطابق الخطاب المرفق

@@ -55,6 +55,13 @@ class Settings(BaseSettings):
     # present (transposition, zero-count) takes the text's digits. Scans
     # have no text layer and are unaffected. Silent: never a finding.
     gpt_vision_text_layer: bool = True
+    # A scan's stand-in for the text layer: the page(s) the read cites for a
+    # document's header are OCR'd deterministically (Azure CU, one or two
+    # pages, cached with the evidence locate — the reviewer's highlight needs
+    # the same layout) and the same witness runs on that text. A focused
+    # model re-read is NOT a witness for thin digits (measured 2026-09-04);
+    # the OCR is. About a cent per scanned document.
+    gpt_vision_scan_witness: bool = True
     # Disk cache of model reads (gpt_vision / gpt_attachments / gpt_reconcile).
     # Off: every run re-reads the documents — what the demo should show.
     extraction_cache: bool = False

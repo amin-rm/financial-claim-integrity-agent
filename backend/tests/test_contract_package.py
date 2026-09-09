@@ -58,9 +58,63 @@ def test_wrong_contract_wrong_amount_wrong_term_and_uncited_letter_each_fail():
     longer = LETTER.model_copy(update={"fields": {**LETTER.fields, "term_months": "24"}})
     out = CHECKS["contract_package_consistent"](_claim(longer, MINUTES), {})
     assert out.ok is False and "term of 24 months; the contract's clause says 18" in out.detail_en
+    # The award-letter NUMBER is not this rule's: it drives no downstream
+    # figure, so it has its own warn rule (below) and never fails a package.
     another = MINUTES.model_copy(update={"fields": {**MINUTES.fields, "award_letter_no": "2410999"}})
     out = CHECKS["contract_package_consistent"](_claim(LETTER, another), {})
-    assert out.ok is False and "cite award letter 2410999; the filed letter is 2410557" in out.detail_en
+    assert out.ok is True and "2410999" not in out.detail_en
+
+
+def test_minutes_citing_another_letter_is_a_warn_worded_by_what_the_pages_confirmed():
+    """2026-09-08 (VRM-900010): the scanned letter's number was read with two
+    digits transposed, the minutes cite the printed number, and the fail-
+    severity package rule rejected a genuine claim. The comparison stays —
+    it is free — but graded: a one-digit disagreement on a value the
+    letter's page could not confirm is a reading for the reviewer; the same
+    disagreement with both pages confirmed, or a far one, is the finding."""
+    by_rule = _gate(_claim(LETTER, MINUTES), "boq_match")
+    assert by_rule["boq.contract_package_letter"].severity is Severity.ok
+    assert "boq.contract_package_letter" not in _gate(_claim(LETTER), "boq_match")  # nothing to compare
+    # transposed on the scan, unconfirmed (no witness status at all = unconfirmed)
+    slipped = LETTER.model_copy(update={"fields": {**LETTER.fields, "reference_no": "2401557"}})
+    f = _gate(_claim(slipped, MINUTES), "boq_match")["boq.contract_package_letter"]
+    assert f.severity is Severity.warn
+    assert "cite award letter 2410557; the filed letter reads 2401557" in f.detail_en and "one digit apart" in f.detail_en
+    assert f.evidence["vendor_file"] == [
+        {"document": "award letter", "file": "award.pdf", "page": 1, "reference_no": "2401557"},
+        {"document": "work commencement", "file": "minutes.pdf", "page": 1, "award_letter_no": "2410557"},
+    ]
+    # both pages print what was read: a real disagreement, plainly worded
+    confirmed = slipped.model_copy(update={"witness": {"reference_no": "printed"}})
+    minutes = MINUTES.model_copy(update={"witness": {"award_letter_no": "printed"}})
+    f = _gate(_claim(confirmed, minutes), "boq_match")["boq.contract_package_letter"]
+    assert f.severity is Severity.warn and "one digit apart" not in f.detail_en
+    # far apart: never softened, whatever the witness says
+    other = LETTER.model_copy(update={"fields": {**LETTER.fields, "reference_no": "2699001"}})
+    f = _gate(_claim(other, MINUTES), "boq_match")["boq.contract_package_letter"]
+    assert f.severity is Severity.warn and "one digit apart" not in f.detail_en
+    # the package rule itself does not carry the number
+    assert by_rule["boq.contract_package"].severity is Severity.ok
+
+
+def test_package_value_or_number_one_slip_off_an_unconfirmed_page_warns_instead_of_failing():
+    """The same grading on the fail-severity comparisons: the letter's
+    awarded amount read 8,500,000.00 for a printed 8,050,000.00 with no OCR
+    to confirm it is a warn that says so; confirmed, or far off, it fails."""
+    slipped = LETTER.model_copy(update={"fields": {**LETTER.fields, "contract_value_with_vat": "8,500,000.00"}})
+    f = _gate(_claim(slipped, MINUTES), "boq_match")["boq.contract_package"]
+    assert f.severity is Severity.warn and "one digit apart" in f.detail_en
+    f = _gate(_claim(slipped.model_copy(update={"witness": {"contract_value_with_vat": "printed"}}), MINUTES), "boq_match")["boq.contract_package"]
+    assert f.severity is Severity.fail and "one digit apart" not in f.detail_en
+    # tender number one digit off, unconfirmed -> warn; a far number -> fail
+    tender = LETTER.model_copy(update={"fields": {**LETTER.fields, "contract_no": "RFQ24/171"}})
+    assert _gate(_claim(tender, MINUTES), "boq_match")["boq.contract_package"].severity is Severity.warn
+    tender = LETTER.model_copy(update={"fields": {**LETTER.fields, "contract_no": "RFQ24/224"}})
+    assert _gate(_claim(tender, MINUTES), "boq_match")["boq.contract_package"].severity is Severity.fail
+    # one soft problem next to a hard one: the hard one decides
+    both = slipped.model_copy(update={"fields": {**slipped.fields, "term_months": "24"}})
+    f = _gate(_claim(both, MINUTES), "boq_match")["boq.contract_package"]
+    assert f.severity is Severity.fail and "one digit apart" in f.detail_en and "term of 24 months" in f.detail_en
 
 
 def test_package_without_a_contract_read_falls_back_to_the_header_and_skips_what_it_cannot_compare():

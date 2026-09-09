@@ -418,6 +418,58 @@ def test_align_codes_trusts_a_plausible_code_and_leaves_price_findings_alone():
     assert rc.needs(docs, {}) == (False, False)
 
 
+def test_scan_witness_ocrs_only_the_cited_header_pages_of_the_first_chunk(monkeypatch):
+    """A 76-page scanned contract: its number and value sit on the page the
+    read cites (p. 2), so ONE page is OCR'd — never the document. No cited
+    page inside the chunk: the chunk's first page. No header document at
+    all (a BoQ appendix): nothing."""
+    from app.services.extraction import locate
+
+    calls: list[int] = []
+    monkeypatch.setattr(locate, "page_text", lambda path, page: calls.append(page) or f"page {page} text 1000 2000 3000")
+    unit = gv.Unit(path=Path("contract.pdf"), doc_type="contract", page_offset=0, page_count=5, chunk_index=0, chunk_total=16, total_pages=76)
+    text = gv._scan_witness_text(unit, {"contract": {"contract_no": "C-1", "page": 2, "penalty_terms": [{"page": 37}]}, "boq": [{"page": 60}]})
+    assert calls == [2] and "page 2 text" in text
+    calls.clear()
+    gv._scan_witness_text(unit, {"contract": {"contract_no": "C-1", "page": 0}})
+    assert calls == [1]
+    calls.clear()
+    assert gv._scan_witness_text(unit, {"boq": [{"page": 3}]}) == "" and calls == []
+    # two documents cite two pages: both, and no more
+    calls.clear()
+    gv._scan_witness_text(unit, {"invoice": {"page": 1}, "coc": {"page": 3}, "receipt": {"page": 4}})
+    assert calls == [1, 3]
+    # OCR unavailable: "" — the read stands
+    monkeypatch.setattr(locate, "page_text", lambda path, page: (_ for _ in ()).throw(RuntimeError("CU not configured")))
+    assert gv._scan_witness_text(unit, {"contract": {"page": 2}}) == ""
+
+
+def test_scanned_contract_header_is_settled_against_the_page_ocr(monkeypatch):
+    """The reader's settle step for a scan (no text layer): the page OCR is
+    the witness text and the same reconcile runs — a value the page does not
+    print, with one printed near-variant that keeps the VAT pair, takes the
+    printed digits. With the switch off, or a text layer present, no OCR."""
+    from app.services.extraction import locate, text_layer
+
+    read = _read(contract={"contract_no": "RFQ24/117", "value_base": 7000000.0, "value_with_vat": 8500000.0, "page": 2})
+    monkeypatch.setattr(gv, "read_unit", lambda unit, client=None, text="": gv.validate_read({"anchors": {}, **{"contract": dict(read["docs"]["contract"])}}))
+    monkeypatch.setattr(gv, "read_key_fields", lambda unit, client=None, text="": {})
+    monkeypatch.setattr(text_layer, "unit_text", lambda unit: "")
+    calls: list[int] = []
+    monkeypatch.setattr(locate, "page_text", lambda path, page: calls.append(page) or "عقد رقم RFQ24/117\nالقيمة 7,000,000.00 ريال\nشامل الضريبة 8,050,000.00 ريال")
+    unit = gv.Unit(path=Path("contract.pdf"), doc_type="contract", page_offset=0, page_count=5, chunk_index=0, chunk_total=1, total_pages=5)
+    [settled] = gv._read_units([unit], client=None)
+    assert calls == [2] and settled["docs"]["contract"]["value_with_vat"] == 8050000.0
+    # switched off: the read stands as the model gave it
+    calls.clear()
+    monkeypatch.setattr(gv.get_settings(), "gpt_vision_scan_witness", False)
+    try:
+        [settled] = gv._read_units([unit], client=None)
+    finally:
+        monkeypatch.setattr(gv.get_settings(), "gpt_vision_scan_witness", True)
+    assert calls == [] and settled["docs"]["contract"]["value_with_vat"] == 8500000.0
+
+
 def test_fix_contract_value_swaps_fields_the_reader_crossed():
     # base cannot exceed the incl-VAT value; base == total×1.15 means the two
     # figures landed in each other's fields.

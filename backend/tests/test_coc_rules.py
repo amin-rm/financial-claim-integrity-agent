@@ -104,11 +104,31 @@ def test_coc_award_letter_vs_filed_letter():
     claim = _claim()
     claim.documents.coc = _coc(claim, award_letter_no="25238997")
     assert "three_way.coc_award_letter" not in _gate(claim, "three_way_match")  # no letter filed
-    claim.documents.detected_attachments = [DetectedAttachment(file_name="award.pdf", doc_key="award letter", fields={"reference_no": "26400871"})]
+    letter = DetectedAttachment(file_name="award.pdf", doc_key="award letter", page=1, fields={"reference_no": "26400871"}, witness={"reference_no": "printed"})
+    claim.documents.detected_attachments = [letter]
     f = _gate(claim, "three_way_match")["three_way.coc_award_letter"]
-    assert f.severity is Severity.warn and f.evidence == {"coc_award_letter": "25238997", "award_letter": "26400871"}
-    claim.documents.detected_attachments[0].fields["reference_no"] = "2523 8997"
+    assert f.severity is Severity.warn
+    assert f.evidence == {"coc_award_letter": "25238997", "vendor_file": [{"document": "award letter", "file": "award.pdf", "page": 1, "reference_no": "26400871"}]}
+    assert "one digit apart" not in f.detail_en  # a far disagreement: the wrong letter, or the wrong claim
+    letter.fields["reference_no"] = "2523 8997"
     assert _gate(claim, "three_way_match")["three_way.coc_award_letter"].severity is Severity.ok
+
+
+def test_coc_award_letter_one_digit_off_an_unconfirmed_scan_is_worded_as_a_reading_to_check():
+    """VRM-900010: the scanned letter read 25128643, the COC prints 25218643.
+    Still a warn (it was a warn before), but the wording says what it is —
+    a transposition the letter's page could not confirm — and never that
+    the wrong letter was filed. Once the page OCR confirms the letter's
+    number, the same disagreement is a real one."""
+    claim = _claim()
+    claim.documents.coc = _coc(claim, award_letter_no="25218643")
+    letter = DetectedAttachment(file_name="award.pdf", doc_key="award letter", page=1, fields={"reference_no": "25128643"})
+    claim.documents.detected_attachments = [letter]
+    f = _gate(claim, "three_way_match")["three_way.coc_award_letter"]
+    assert f.severity is Severity.warn and "one digit apart" in f.detail_en and "check the number on the page" in f.detail_en
+    letter.witness = {"reference_no": "printed"}
+    f = _gate(claim, "three_way_match")["three_way.coc_award_letter"]
+    assert f.severity is Severity.warn and "one digit apart" not in f.detail_en
 
 
 def test_coc_without_the_extra_fields_is_not_penalised():

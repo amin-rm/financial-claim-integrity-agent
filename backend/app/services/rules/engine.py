@@ -1356,12 +1356,23 @@ def coc_award_letter_matches(claim: Claim, params: dict) -> CheckOutcome:
     ref = (letter.fields.get("reference_no") if letter else "") or ""
     if not coc.award_letter_no or not ref:
         return CheckOutcome(ok=None, detail_en="No award letter number to compare (COC or filed letter).", detail_ar="لا يوجد رقم خطاب ترسية للمقارنة (في المحضر أو في الخطاب المرفق).")
-    ok = _ident_key(coc.award_letter_no) == _ident_key(ref)
+    tier = _ident_tier(coc.award_letter_no, ref)
+    evidence = {"coc_award_letter": coc.award_letter_no, "vendor_file": [_doc_entry(letter, reference_no=ref)]}
+    if tier == "exact":
+        return CheckOutcome(
+            ok=True,
+            detail_en=f"COC cites award letter {coc.award_letter_no}, the letter on file.",
+            detail_ar=f"يشير المحضر إلى خطاب الترسية {coc.award_letter_no}، وهو الخطاب المرفق.",
+            evidence=evidence,
+        )
+    # The COC is a born-digital D365 print, witnessed by its text layer; the
+    # letter is usually a scan — its OCR witness decides how this is worded.
+    soft = _soft(tier, _unconfirmed(letter, "reference_no"))
     return CheckOutcome(
-        ok=ok,
-        detail_en=f"COC cites award letter {coc.award_letter_no}; the filed award letter is {ref}.",
-        detail_ar=f"يشير المحضر إلى خطاب الترسية {coc.award_letter_no}؛ الخطاب المرفق رقمه {ref}.",
-        evidence={"coc_award_letter": coc.award_letter_no, "award_letter": ref},
+        ok=False,
+        detail_en=f"COC cites award letter {coc.award_letter_no}; the filed award letter reads {ref}" + (f" — {_SOFT_EN}." if soft else "."),
+        detail_ar=f"يشير المحضر إلى خطاب الترسية {coc.award_letter_no}؛ الخطاب المرفق يُقرأ {ref}" + (f" — {_SOFT_AR}." if soft else "."),
+        evidence=evidence,
     )
 
 
@@ -1382,6 +1393,66 @@ def _money(value: str) -> float:
         return float((value or "").translate(_AR_DIGITS_RULES).replace(",", "").replace(" ", "") or 0)
     except ValueError:
         return 0.0
+
+
+# ── graded disagreement ──────────────────────────────────────────────────────
+# Two documents printing the same fact are compared in code, always: the
+# comparison is free. What a DISAGREEMENT means is graded: values one vision
+# slip apart (a transposition, one digit substituted / dropped / added) look
+# exactly like a misread — and exactly like a typo on the vendor's letter.
+# Only the page's own witness (DetectedAttachment.witness: the text layer of
+# a born-digital file, a deterministic OCR of a scan) tells those apart. A
+# slip on a value the page could NOT confirm is a reading for the reviewer to
+# check, worded so and downgraded to warn; a slip both pages confirm, or a
+# far disagreement, is the rule's finding at its own severity. Nothing here
+# corrects a value toward the other document — the witness only ever settles
+# a value against its own page, at read time.
+
+
+def _ident_tier(a: str, b: str) -> str:
+    """"exact" / "slip" / "far" for two identifiers in comparison form."""
+    from app.services.extraction.text_layer import near
+
+    ka, kb = _ident_key(a), _ident_key(b)
+    return "exact" if ka == kb else "slip" if near(ka, kb) else "far"
+
+
+def _ref_tier(printed: str, expected: str) -> str:
+    """Contract / tender numbers, suffix-tolerant like _contract_ref_match:
+    "P RFQ24/117" is exact for "RFQ24/117"; a slip is judged on the aligned tails."""
+    from app.services.extraction.text_layer import near
+
+    if _contract_ref_match(printed, expected):
+        return "exact"
+    ka, kb = _ident_key(printed), _ident_key(expected)
+    if not ka or not kb:
+        return "far"
+    n = min(len(ka), len(kb))
+    return "slip" if near(ka, kb) or near(ka[-n:], kb[-n:]) else "far"
+
+
+def _amount_tier(a: float, b: float, tol: float = 1.0) -> str:
+    from app.services.extraction.text_layer import near
+
+    if abs(a - b) <= tol:
+        return "exact"
+    return "slip" if near(f"{a:.2f}", f"{b:.2f}") else "far"
+
+
+def _unconfirmed(a: DetectedAttachment | None, field: str) -> bool:
+    """Whether a value read from a vendor-file document was NOT found on its
+    own page — no text layer or OCR, or nothing printed near it. No status at
+    all counts as unconfirmed: the safe direction."""
+    return a is not None and a.witness.get(field) not in ("printed", "corrected")
+
+
+def _soft(tier: str, *unconfirmed: bool) -> bool:
+    """A one-slip disagreement involving a value no page confirmed."""
+    return tier == "slip" and any(unconfirmed)
+
+
+_SOFT_EN = "one digit apart, and the page could not confirm the reading — check the number on the page"
+_SOFT_AR = "الفرق رقم واحد ولم تتأكد القراءة من الصفحة — راجع الرقم على الصفحة"
 
 
 @check("contract_package_consistent")
@@ -1410,21 +1481,26 @@ def contract_package_consistent(claim: Claim, params: dict) -> CheckOutcome:
     evidence: dict = {"contract": own, "vendor_file": []}
     problems_en: list[str] = []
     problems_ar: list[str] = []
+    soft: list[bool] = []  # per problem: a one-slip disagreement on a value its page could not confirm
     compared = 0
     keys = ("contract_no", "award_letter_no", "commencement_date", "contract_value_with_vat", "term_months", "reference_no", "issue_date")
     for a in (letter, minutes):
         if a is not None:
             evidence["vendor_file"].append(_doc_entry(a, **{k: a.fields[k] for k in keys if a.fields.get(k)}))
 
+    # The contract side is taken as confirmed: its header has the focused
+    # verify read and the text-layer / page-OCR witness of the main reader.
     def compare_ref(a: DetectedAttachment | None, field: str, expected: str, what_en: str, what_ar: str) -> None:
         nonlocal compared
         printed = a.fields.get(field) if a else ""
         if not a or not printed or not expected:
             return
         compared += 1
-        if not _contract_ref_match(printed, expected):
-            problems_en.append(f"{_att_label(a)[0]} {what_en} {printed}, not {expected}")
-            problems_ar.append(f"{_att_label(a)[1]} {what_ar} {printed} لا {expected}")
+        tier = _ref_tier(printed, expected)
+        if tier != "exact":
+            soft.append(_soft(tier, _unconfirmed(a, field)))
+            problems_en.append(f"{_att_label(a)[0]} {what_en} {printed}, not {expected}" + (f" ({_SOFT_EN})" if soft[-1] else ""))
+            problems_ar.append(f"{_att_label(a)[1]} {what_ar} {printed} لا {expected}" + (f" ({_SOFT_AR})" if soft[-1] else ""))
 
     def compare_amount(a: DetectedAttachment | None) -> None:
         nonlocal compared
@@ -1432,9 +1508,11 @@ def contract_package_consistent(claim: Claim, params: dict) -> CheckOutcome:
         if not a or not printed or not value_with_vat:
             return
         compared += 1
-        if abs(printed - value_with_vat) > 1.0:
-            problems_en.append(f"{_att_label(a)[0]} states {printed:,.2f} incl. VAT; the contract's value is {value_with_vat:,.2f}")
-            problems_ar.append(f"{_att_label(a)[1]} يذكر {printed:,.2f} شامل الضريبة؛ قيمة العقد {value_with_vat:,.2f}")
+        tier = _amount_tier(printed, value_with_vat)
+        if tier != "exact":
+            soft.append(_soft(tier, _unconfirmed(a, "contract_value_with_vat")))
+            problems_en.append(f"{_att_label(a)[0]} states {printed:,.2f} incl. VAT; the contract's value is {value_with_vat:,.2f}" + (f" ({_SOFT_EN})" if soft[-1] else ""))
+            problems_ar.append(f"{_att_label(a)[1]} يذكر {printed:,.2f} شامل الضريبة؛ قيمة العقد {value_with_vat:,.2f}" + (f" ({_SOFT_AR})" if soft[-1] else ""))
 
     compare_ref(letter, "contract_no", contract_no, "awards tender", "يرسي المنافسة")
     compare_ref(minutes, "contract_no", contract_no, "is for project", "يخص المشروع")
@@ -1443,13 +1521,11 @@ def contract_package_consistent(claim: Claim, params: dict) -> CheckOutcome:
     if letter is not None and letter.fields.get("term_months") and term_months:
         compared += 1
         if _money(letter.fields["term_months"]) != term_months:
+            soft.append(False)  # a term is two digits, often also spelt out — no slip tier
             problems_en.append(f"{_att_label(letter)[0]} sets a term of {letter.fields['term_months']} months; the contract's clause says {term_months}")
             problems_ar.append(f"{_att_label(letter)[1]} يحدد المدة بـ {letter.fields['term_months']} شهراً؛ بند العقد يقول {term_months}")
-    if minutes is not None and letter is not None and minutes.fields.get("award_letter_no") and letter.fields.get("reference_no"):
-        compared += 1
-        if _ident_key(minutes.fields["award_letter_no"]) != _ident_key(letter.fields["reference_no"]):
-            problems_en.append(f"the minutes cite award letter {minutes.fields['award_letter_no']}; the filed letter is {letter.fields['reference_no']}")
-            problems_ar.append(f"يشير المحضر إلى خطاب الترسية {minutes.fields['award_letter_no']}؛ الخطاب المرفق رقمه {letter.fields['reference_no']}")
+    # The award letter NUMBER cited by the minutes is its own warn rule
+    # (minutes_cite_filed_letter): it drives no downstream figure.
     if not compared:
         return CheckOutcome(
             ok=None,
@@ -1466,6 +1542,46 @@ def contract_package_consistent(claim: Claim, params: dict) -> CheckOutcome:
         ok=not problems_en,
         detail_en=("; ".join(problems_en) + ".") if problems_en else f"The {filed_en} {agree_en} (number, value, term).",
         detail_ar=("؛ ".join(problems_ar) + ".") if problems_ar else f"{filed_ar} {agree_ar} (الرقم، القيمة، المدة).",
+        evidence=evidence,
+        # Every problem a one-slip reading no page confirmed: the reviewer
+        # reads the page, the claim is not rejected on it.
+        severity_override=Severity.warn if problems_en and all(soft) else None,
+    )
+
+
+@check("minutes_cite_filed_letter")
+def minutes_cite_filed_letter(claim: Claim, params: dict) -> CheckOutcome:
+    """The commencement minutes name the award letter they follow; the filed
+    letter carries that number. The number changes nothing downstream — it
+    corroborates the package — so this is a warn rule; and because the
+    letter is usually a scan, a one-digit disagreement its OCR could not
+    confirm is worded as a reading to check, not as the wrong document.
+    (2026-09-08: the reader transposed a scanned letter's number and, with
+    this comparison inside the fail-severity package rule, a genuine claim
+    was rejected.)"""
+    letter, minutes = _filed(claim, "award letter"), _filed(claim, "work commencement")
+    cited = (minutes.fields.get("award_letter_no") if minutes else "") or ""
+    ref = (letter.fields.get("reference_no") if letter else "") or ""
+    if not cited or not ref:
+        return CheckOutcome(
+            ok=None,
+            detail_en="No award letter number to compare (minutes and letter both filed, both printing the number).",
+            detail_ar="لا يوجد رقم خطاب ترسية للمقارنة (يلزم المحضر والخطاب معاً وأن يطبع كلاهما الرقم).",
+        )
+    evidence = {"vendor_file": [_doc_entry(letter, reference_no=ref), _doc_entry(minutes, award_letter_no=cited)]}
+    tier = _ident_tier(cited, ref)
+    if tier == "exact":
+        return CheckOutcome(
+            ok=True,
+            detail_en=f"The commencement minutes cite award letter {cited}, the letter on file.",
+            detail_ar=f"يشير محضر بدء الأعمال إلى خطاب الترسية {cited}، وهو الخطاب المرفق.",
+            evidence=evidence,
+        )
+    soft = _soft(tier, _unconfirmed(minutes, "award_letter_no"), _unconfirmed(letter, "reference_no"))
+    return CheckOutcome(
+        ok=False,
+        detail_en=f"The commencement minutes cite award letter {cited}; the filed letter reads {ref}" + (f" — {_SOFT_EN}." if soft else "."),
+        detail_ar=f"يشير محضر بدء الأعمال إلى خطاب الترسية {cited}؛ الخطاب المرفق يُقرأ {ref}" + (f" — {_SOFT_AR}." if soft else "."),
         evidence=evidence,
     )
 
@@ -1984,6 +2100,7 @@ def attachment_identity_consistent(claim: Claim, params: dict) -> CheckOutcome:
     evidence: dict = {"vendor_file": [_doc_entry(a, **ok) for a, ok in printed]}
     problems_en: list[str] = []
     problems_ar: list[str] = []
+    soft: list[bool] = []
     compared = False
     for fkey, lab_en, lab_ar in (
         ("cr_number", "CR number", "رقم السجل التجاري"),
@@ -1994,11 +2111,16 @@ def attachment_identity_consistent(claim: Claim, params: dict) -> CheckOutcome:
         if len(vals) < 2:
             continue
         compared = True
-        if len({_ident_key(v) for _, v in vals}) > 1:
+        distinct = sorted({_ident_key(v) for _, v in vals})
+        if len(distinct) > 1:
+            # Every distinct pair one slip apart, and some value its own page
+            # could not confirm: a reading to check, not a second establishment.
+            slips = all(_ident_tier(x, y) == "slip" for i, x in enumerate(distinct) for y in distinct[i + 1 :])
+            soft.append(slips and any(_unconfirmed(a, fkey) for a, _ in vals))
             listing_en = "; ".join(f"{_att_label(a)[0]}: {v}" for a, v in vals)
             listing_ar = "؛ ".join(f"{_att_label(a)[1]}: {v}" for a, v in vals)
-            problems_en.append(f"{lab_en} differs across the filed documents ({listing_en})")
-            problems_ar.append(f"{lab_ar} يختلف بين المستندات المرفقة ({listing_ar})")
+            problems_en.append(f"{lab_en} differs across the filed documents ({listing_en})" + (f" — {_SOFT_EN}" if soft[-1] else ""))
+            problems_ar.append(f"{lab_ar} يختلف بين المستندات المرفقة ({listing_ar})" + (f" — {_SOFT_AR}" if soft[-1] else ""))
     if not compared:
         return CheckOutcome(
             ok=None,
@@ -2011,6 +2133,7 @@ def attachment_identity_consistent(claim: Claim, params: dict) -> CheckOutcome:
         detail_en=("; ".join(problems_en) + ".") if problems_en else "CR and VAT numbers agree across every document that prints them.",
         detail_ar=("؛ ".join(problems_ar) + ".") if problems_ar else "رقم السجل التجاري والرقم الضريبي متطابقان في كل المستندات التي تطبعهما.",
         evidence=evidence,
+        severity_override=Severity.warn if problems_en and all(soft) else None,
     )
 
 
@@ -2164,7 +2287,7 @@ def attachment_certificates_valid(claim: Claim, params: dict) -> CheckOutcome:
     printed in Hijri is left to the human eye, never miscompared."""
     watch = [str(d) for d in params.get("documents", ["commercial registration", "zakat certificate", "gosi certificate"])]
     ref = _parse_date(claim.claim_date) or date.today()
-    expired: list[tuple[str, str, str]] = []
+    expired: list[tuple[str, str, str, bool]] = []  # label_en, label_ar, iso, unconfirmed
     evidence: dict = {"as_of": ref.isoformat(), "vendor_file": []}
     seen = False
     for a in claim.documents.detected_attachments:
@@ -2178,7 +2301,7 @@ def attachment_certificates_valid(claim: Claim, params: dict) -> CheckOutcome:
         evidence["vendor_file"].append(_doc_entry(a, expiry_date=d.isoformat()))
         if d < ref:
             en, ar = _att_label(a)
-            expired.append((en, ar, d.isoformat()))
+            expired.append((en, ar, d.isoformat(), _unconfirmed(a, "expiry_date")))
     if not seen:
         return CheckOutcome(
             ok=None,
@@ -2186,13 +2309,19 @@ def attachment_certificates_valid(claim: Claim, params: dict) -> CheckOutcome:
             detail_ar="لا توجد تواريخ انتهاء ميلادية قابلة للمقارنة في الشهادات.",
         )
     ok = not expired
-    listing_en = "; ".join(f"{en} expired {iso}" for en, _, iso in expired)
-    listing_ar = "؛ ".join(f"{ar} منتهية منذ {iso}" for _, ar, iso in expired)
+    # An expiry the certificate's own page (text layer / OCR) did not confirm
+    # is a reading to check before Finance bounces the package on it.
+    soft = bool(expired) and all(u for *_, u in expired)
+    unread_en = " (the expiry read could not be confirmed on the page — check the certificate)" if soft else ""
+    unread_ar = " (لم تتأكد قراءة تاريخ الانتهاء من الصفحة — راجع الشهادة)" if soft else ""
+    listing_en = "; ".join(f"{en} expired {iso}" for en, _, iso, _ in expired)
+    listing_ar = "؛ ".join(f"{ar} منتهية منذ {iso}" for _, ar, iso, _ in expired)
     return CheckOutcome(
         ok=ok,
-        detail_en=f"All certificates valid as of {ref.isoformat()}." if ok else f"{listing_en} — as of the claim date {ref.isoformat()}.",
-        detail_ar=f"جميع الشهادات سارية حتى {ref.isoformat()}." if ok else f"{listing_ar} — بتاريخ المطالبة {ref.isoformat()}.",
+        detail_en=f"All certificates valid as of {ref.isoformat()}." if ok else f"{listing_en} — as of the claim date {ref.isoformat()}{unread_en}.",
+        detail_ar=f"جميع الشهادات سارية حتى {ref.isoformat()}." if ok else f"{listing_ar} — بتاريخ المطالبة {ref.isoformat()}{unread_ar}.",
         evidence=evidence,
+        severity_override=Severity.warn if soft else None,
     )
 
 

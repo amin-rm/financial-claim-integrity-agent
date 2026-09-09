@@ -1261,6 +1261,43 @@ def _passes_for(unit: Unit) -> int:
     return max(1, s.gpt_vision_passes) if unit.page_count <= s.gpt_vision_consensus_max_pages else 1
 
 
+_HEADER_SECTIONS = ("invoice", "coc", "contract", "receipt")
+
+
+def _scan_witness_text(unit: Unit, docs: dict[str, Any]) -> str:
+    """A scan's stand-in for the text layer: a deterministic OCR (Azure CU,
+    from the same disk cache the evidence locate fills) of the page(s) the
+    read cites for the document header — where the contract's number and
+    value, the invoice's number and VAT number, the change order's amounts
+    are printed. Only the first chunk of a file is asked (the header is
+    there) and at most two pages, so a 76-page scanned contract costs one
+    OCR'd page. The reconcile that follows is the text-layer one: a value
+    the OCR does not print, with exactly one printed near-variant that keeps
+    the document's arithmetic, takes the printed digits. OCR unavailable:
+    "" and the read stands as it is."""
+    from app.services.extraction.locate import page_text
+
+    pages: list[int] = []
+    for section in _HEADER_SECTIONS + ("change_orders",):
+        block = docs.get(section)
+        for item in block if isinstance(block, list) else [block]:
+            if isinstance(item, dict):
+                p = _int(item.get("page"))
+                if p and p not in pages:
+                    pages.append(p)
+    lo, hi = unit.page_offset + 1, unit.page_offset + unit.page_count
+    pages = [p for p in pages if lo <= p <= hi][:2]
+    if not pages and any(isinstance(docs.get(s), dict) for s in _HEADER_SECTIONS):
+        pages = [lo]
+    texts: list[str] = []
+    for p in pages:
+        try:
+            texts.append(page_text(unit.path, p))
+        except Exception:
+            logger.warning("scan witness: OCR unavailable for %s p.%d", unit.path.name, p, exc_info=True)
+    return "\n".join(t for t in texts if t)
+
+
 def _read_units(units: list[Unit], client: Any) -> list[dict[str, Any] | None]:
     """Every (unit, pass) job through ONE pool — a 76-page contract's chunks
     and a 1-page invoice's two passes all in flight together. Per unit: vote;
@@ -1315,11 +1352,14 @@ def _read_units(units: list[Unit], client: Any) -> list[dict[str, Any] | None]:
         settled = vote(reads)
         if key_fields.get(ui):
             settled = apply_key_fields(settled, key_fields[ui])
-        if texts[ui]:
-            fixed = text_layer.reconcile(settled["docs"], texts[ui])
+        text, witness = texts[ui], "text layer"
+        if not text and s.gpt_vision_scan_witness and units[ui].chunk_index == 0:
+            text, witness = _scan_witness_text(units[ui], settled["docs"]), "page OCR"
+        if text:
+            fixed = text_layer.reconcile(settled["docs"], text)
             if fixed:
-                logger.info("text layer settled %s chunk %d: %s", units[ui].path.name, units[ui].chunk_index + 1, "; ".join(fixed))
-        _settle_coc_dates(settled, texts[ui], units[ui])
+                logger.info("%s settled %s chunk %d: %s", witness, units[ui].path.name, units[ui].chunk_index + 1, "; ".join(fixed))
+        _settle_coc_dates(settled, text, units[ui])
         return settled
 
     with ThreadPoolExecutor(max_workers=workers) as pool:
@@ -1339,7 +1379,7 @@ def read_stamp(*, max_pages: int | None = None) -> str:
     return (
         f"{READ_SYSTEM}\x00{KEY_FIELDS_SYSTEM}\x00{vision_model()}\x00{s.gpt_vision_chunk_pages}\x00{max_pages or 0}"
         f"\x00img{s.gpt_vision_render_dpi}\x00passes{s.gpt_vision_passes}/{s.gpt_vision_consensus_max_pages}"
-        f"\x00verify{int(s.gpt_vision_verify)}\x00text{int(s.gpt_vision_text_layer)}\x00readhint1\x00value2"
+        f"\x00verify{int(s.gpt_vision_verify)}\x00text{int(s.gpt_vision_text_layer)}\x00scan{int(s.gpt_vision_scan_witness)}\x00readhint1\x00value2"
     )
 
 
