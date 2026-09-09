@@ -29,3 +29,6 @@ ui/build.log
 
 # Office lock files (a document open in Word)
 ~$*
+
+# Word documents kept next to the repo (demo guides) are not source
+*.docx
