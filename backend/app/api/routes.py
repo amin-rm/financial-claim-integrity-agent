@@ -28,7 +28,7 @@ from app.domain.models import (
     RunResult,
     Verdict,
 )
-from app.services import store
+from app.services import active_runs, store
 from app.domain.stages import STAGES, Stage
 from app.services import pipeline, submissions
 from app.services.datasource import get_source
@@ -115,14 +115,55 @@ def run_claim(claim_id: str, gates: str | None = None) -> RunResult:
         unknown = gate_ids - {s.id for s in STAGES}
         if unknown:
             raise HTTPException(status_code=422, detail=f"Unknown gates: {', '.join(sorted(unknown))}")
+    run_gates = sorted(gate_ids) if gate_ids is not None else [s.id for s in STAGES]
+    step = max(_STAGE_STEP.get(g, 0) for g in run_gates) if run_gates else 0
+    # One run per claim at a time: a reloaded page must never start a second
+    # one on top of the thread still working on the first.
+    if not active_runs.start(claim_id, run_gates, step):
+        raise HTTPException(status_code=409, detail="A run is already in progress for this claim")
     try:
-        return pipeline.run_claim(claim, gate_ids)
+        result = pipeline.run_claim(claim, gate_ids)
     except FileNotFoundError as exc:
+        active_runs.finish(claim_id, error=str(exc))
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     except RuntimeError as exc:
         # The reader could not produce anything (Azure outage, throttling,
         # an unreadable file): tell the reviewer, do not dump a stack trace.
-        raise HTTPException(status_code=502, detail=f"Document reading failed — {exc}. Try again in a moment.") from exc
+        msg = f"Document reading failed — {exc}. Try again in a moment."
+        active_runs.finish(claim_id, error=msg)
+        raise HTTPException(status_code=502, detail=msg) from exc
+    except BaseException:
+        active_runs.finish(claim_id, error="The run failed unexpectedly.")
+        raise
+    # The wizard records its step when it receives the result; a page that
+    # reloaded mid-run never will, so the server records it too (never
+    # backwards — a re-run of step 2 from step 4 stays at step 4).
+    if step and step > store.get_progress(claim_id):
+        store.set_progress(claim_id, step)
+    active_runs.finish(claim_id)
+    return result
+
+
+_STAGE_STEP = {s.id: s.order for s in STAGES}
+
+
+class RunStatus(BaseModel):
+    """Whether a gate run is in flight for the claim (the page reloaded
+    during one shows that step as running and waits for the result)."""
+
+    running: bool
+    step: int | None = None  # the wizard step the run belongs to
+    gates: list[str] = []
+    started_at: float | None = None  # unix seconds
+    elapsed_s: float = 0.0
+    error: str | None = None  # the last run's failure, while recent
+
+
+@router.get("/claims/{claim_id}/run/status", response_model=RunStatus)
+def run_status(claim_id: str) -> RunStatus:
+    if _find_claim(claim_id) is None:
+        raise HTTPException(status_code=404, detail=f"Unknown claim {claim_id}")
+    return RunStatus(**active_runs.status(claim_id))
 
 
 @router.get("/claims/{claim_id}/run", response_model=RunResult | None)

@@ -11,7 +11,7 @@ import { AuthProvider, useAuth } from "@/lib/auth-context"
 import { LanguageProvider, useLang } from "@/lib/i18n"
 import { ClaimsListPage } from "@/pages/ClaimsListPage"
 import { LoginPage } from "@/pages/LoginPage"
-import { ClaimDetailPage, SubmitClaimPage } from "@/pages/ReviewWizard"
+import { ClaimPage } from "@/pages/ReviewWizard"
 
 /** Signed-in identity + sign-out, mirroring the prequalification header.
  *  Single role: the procedure's step-1 actor (SP-01-04-05-02: أخصائي إدارة
@@ -125,8 +125,10 @@ export default function App() {
               <Route element={<ProtectedRoute />}>
                 <Route element={<Shell />}>
                   <Route path="/" element={<ClaimsListPage />} />
-                  <Route path="/claims/:id" element={<ClaimDetailPage />} />
-                  <Route path="/submit" element={<SubmitClaimPage />} />
+                  {/* One element for both: a fresh intake keeps its wizard
+                      when its URL becomes the claim's (see ClaimPage). */}
+                  <Route path="/claims/:id" element={<ClaimPage />} />
+                  <Route path="/submit" element={<ClaimPage />} />
                   <Route path="*" element={<Navigate to="/" replace />} />
                 </Route>
               </Route>

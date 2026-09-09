@@ -26,11 +26,26 @@ async function get<T>(path: string): Promise<T> {
   return res.json() as Promise<T>
 }
 
+export interface RunStatus {
+  running: boolean
+  /** The wizard step the in-flight run belongs to. */
+  step: number | null
+  gates: string[]
+  started_at: number | null
+  elapsed_s: number
+  /** The last run's failure, while recent — a reload during a run that
+   *  then failed learns why. */
+  error: string | null
+}
+
 export const api = {
   stages: () => get<Stage[]>("/api/stages"),
   claims: () => get<Claim[]>("/api/claims"),
   claim: (id: string) => get<Claim>(`/api/claims/${id}`),
   latestRun: (id: string) => get<RunResult | null>(`/api/claims/${id}/run`),
+  /** Whether a gate run is in flight for the claim — a page that reloads
+   *  mid-run shows that step as running and polls this until it lands. */
+  runStatus: (id: string) => get<RunStatus>(`/api/claims/${id}/run/status`),
   /** Run every gate, or a cumulative subset for the guided step-by-step flow. */
   run: async (id: string, gates?: string[]): Promise<RunResult> => {
     const qs = gates?.length ? `?gates=${gates.join(",")}` : ""

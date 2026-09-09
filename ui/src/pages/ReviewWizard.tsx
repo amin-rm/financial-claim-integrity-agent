@@ -1,5 +1,5 @@
 import * as React from "react"
-import { Link, useParams } from "react-router-dom"
+import { Link, useNavigate, useParams } from "react-router-dom"
 import {
   ArrowLeft,
   ArrowRight,
@@ -31,7 +31,7 @@ import { PenaltyTermsCard } from "@/components/PenaltyTermsCard"
 import { QrPanel } from "@/components/QrPanel"
 import { StatusPill } from "@/components/StatusPill"
 import { Button } from "@/components/ui/button"
-import { api, exportUrl } from "@/lib/api"
+import { api, exportUrl, type RunStatus } from "@/lib/api"
 import { useLang } from "@/lib/i18n"
 import { cn, formatMoney } from "@/lib/utils"
 import type {
@@ -229,30 +229,64 @@ const RUN_PHASES: Record<GateStepNo, { en: string; ar: string }[]> = {
 
 const numStr = (v: number): string => (v ? String(v) : "")
 
-export function ReviewWizard({ existing, initialRun }: { existing?: Claim; initialRun?: RunResult | null }) {
+export function ReviewWizard({
+  existing,
+  initialRun,
+  initialRunning,
+  onCreated,
+}: {
+  existing?: Claim
+  initialRun?: RunResult | null
+  /** A gate run already in flight for this claim when the page loaded (the
+   *  reviewer refreshed mid-run): the wizard opens on that step, shows it
+   *  running, and waits for the result. */
+  initialRunning?: RunStatus | null
+  /** Called once, with the new claim's id, the moment a fresh intake has
+   *  created its claim (step 1 submitted, before its gate runs). */
+  onCreated?: (id: string) => void
+}) {
   const { t, pick } = useLang()
 
   // ERP-sourced records are read-only: fields & documents come from D365/mock;
   // the wizard still runs their gates step by step.
   const ro = existing?.origin === "erp"
 
-  const initialStep: StepNo = existing
-    ? ((Math.min(Math.max(existing.review_step, 1), initialRun ? 6 : 5) as StepNo))
-    : 1
+  const resumedStep = initialRunning?.running && initialRunning.step ? (Math.min(Math.max(initialRunning.step, 1), 5) as GateStepNo) : null
+  const initialStep: StepNo = resumedStep
+    ? resumedStep
+    : existing
+      ? ((Math.min(Math.max(existing.review_step, 1), initialRun ? 6 : 5) as StepNo))
+      : 1
 
   const [step, setStep] = React.useState<StepNo>(initialStep)
   // Furthest step the reviewer has reached — revisiting an earlier step must
   // not "un-complete" the later ones or discard their cached gate results.
   const [maxStep, setMaxStep] = React.useState<StepNo>(initialStep)
   const [phase, setPhase] = React.useState<Phase>(() =>
-    initialRun && initialStep <= 5 && initialRun.gates.some((g) => g.gate === GATE_BY_STEP[initialStep as GateStepNo])
-      ? "results"
-      : "form"
+    resumedStep
+      ? "running"
+      : initialRun && initialStep <= 5 && initialRun.gates.some((g) => g.gate === GATE_BY_STEP[initialStep as GateStepNo])
+        ? "results"
+        : "form"
   )
   const [stages, setStages] = React.useState<Stage[]>([])
   const [error, setError] = React.useState("")
   const [d365Open, setD365Open] = React.useState(false)
-  const [phaseIdx, setPhaseIdx] = React.useState(0)
+  // The narration line the runner is on; a resumed run picks up where the
+  // elapsed time says it would be.
+  const [phaseIdx, setPhaseIdx] = React.useState(() =>
+    resumedStep ? Math.min(Math.floor((initialRunning?.elapsed_s ?? 0) / 1.1), RUN_PHASES[resumedStep].length - 1) : 0
+  )
+  // The step whose gate is running right now (here or on the server): that
+  // step is locked to its runner, later steps are closed, earlier ones stay
+  // open to look at — and coming back shows the run still in progress.
+  const [runningStep, setRunningStep] = React.useState<GateStepNo | null>(resumedStep)
+  // A run this page did not start (it was found in flight on load) has no
+  // request to await — its result is polled for instead.
+  const pollingRun = React.useRef(resumedStep !== null)
+  const stepRef = React.useRef<StepNo>(initialStep)
+  stepRef.current = step
+  const busy = runningStep !== null
 
   // -- step 1: claim header + tax invoice ------------------------------------
   const [fields, setFields] = React.useState(() => ({
@@ -559,6 +593,7 @@ export function ReviewWizard({ existing, initialRun }: { existing?: Claim; initi
     setError("")
     setPhase("running")
     setPhaseIdx(0)
+    setRunningStep(stepNo)
     const narration = RUN_PHASES[stepNo]
     const timer = window.setInterval(
       () => setPhaseIdx((i) => Math.min(i + 1, narration.length - 1)),
@@ -636,26 +671,76 @@ export function ReviewWizard({ existing, initialRun }: { existing?: Claim; initi
       }
       // ERP-sourced claims skip the update — their data is the ERP's.
       setClaim(current)
+      // The claim exists from here on: the page moves from /submit to the
+      // claim's own URL (same wizard instance, nothing lost) so a refresh
+      // mid-run resumes it at its persisted step instead of a blank form.
+      if (!claim && current) onCreated?.(current.id)
       const result = await api.run(current!.id, CUM_GATES[stepNo])
       await minWait
       setRun(result)
       // The run's read is the authority on the change orders from here on
       // (every file, de-duplicated by number, with the staged file names).
       if (result.extracted?.change_orders?.length) setCoOrders(result.extracted.change_orders)
-      setPhase("results")
+      // The reviewer may have stepped back to look at an earlier step while
+      // this ran: only the running step's own view flips to its results.
+      if (stepRef.current === stepNo) setPhase("results")
       setMaxStep((m) => Math.max(m, stepNo) as StepNo)
       api.setProgress(current!.id, stepNo).catch(() => {})
     } catch (e) {
       setError(String(e))
-      setPhase("form")
+      if (stepRef.current === stepNo) setPhase("form")
     } finally {
       window.clearInterval(timer)
+      setRunningStep(null)
     }
   }
 
-  /** Show a step's cached results when its gate already ran; otherwise its form. */
+  // A run found in flight on load: keep the runner's narration moving and
+  // poll the server until the run lands, then show its result (or its
+  // failure) exactly as if this page had awaited it.
+  React.useEffect(() => {
+    if (!pollingRun.current || runningStep === null || !claim) return
+    const id = claim.id
+    const stepNo = runningStep
+    const narration = RUN_PHASES[stepNo]
+    const tick = window.setInterval(() => setPhaseIdx((i) => Math.min(i + 1, narration.length - 1)), 1100)
+    let stopped = false
+    const settle = async () => {
+      try {
+        const s = await api.runStatus(id)
+        if (stopped || s.running) return
+        stopped = true
+        pollingRun.current = false
+        if (s.error) {
+          setError(s.error)
+          if (stepRef.current === stepNo) setPhase("form")
+        } else {
+          const r = await api.latestRun(id)
+          if (r) {
+            setRun(r)
+            if (r.extracted?.change_orders?.length) setCoOrders(r.extracted.change_orders)
+          }
+          if (stepRef.current === stepNo) setPhase("results")
+          setMaxStep((m) => Math.max(m, stepNo) as StepNo)
+        }
+        setRunningStep(null)
+      } catch {
+        /* transient — the next poll retries */
+      }
+    }
+    const timer = window.setInterval(settle, 2000)
+    void settle()
+    return () => {
+      stopped = true
+      window.clearInterval(timer)
+      window.clearInterval(tick)
+    }
+  }, [runningStep, claim])
+
+  /** Show a step's cached results when its gate already ran; otherwise its
+   *  form — and the running step its runner. */
   const phaseForStep = (s: StepNo): Phase =>
-    s === 6 || gateFor(s as GateStepNo) ? "results" : "form"
+    s === runningStep ? "running" : s === 6 || gateFor(s as GateStepNo) ? "results" : "form"
 
   const continueToNext = () => {
     const next = Math.min(step + 1, 6) as StepNo
@@ -698,11 +783,11 @@ export function ReviewWizard({ existing, initialRun }: { existing?: Claim; initi
 
   const ResultActions = ({ last }: { last?: boolean }) => (
     <div className="flex items-center justify-between">
-      <Button variant="ghost" size="sm" onClick={() => setPhase("form")}>
+      <Button variant="ghost" size="sm" onClick={() => setPhase("form")} disabled={busy}>
         <Pencil />
         {t("Adjust & re-run", "تعديل وإعادة التحليل")}
       </Button>
-      <Button onClick={continueToNext}>
+      <Button onClick={continueToNext} disabled={busy}>
         {last ? t("View recommendation", "عرض التوصية") : t("Continue", "متابعة")}
         <ArrowRight className="rtl:rotate-180" />
       </Button>
@@ -811,8 +896,12 @@ export function ReviewWizard({ existing, initialRun }: { existing?: Claim; initi
             const done = maxStep > s.no || (s.no <= 5 && !!gateFor(s.no as GateStepNo))
             const Icon = s.icon
             const isLast = i === STEP_LABELS.length - 1
+            // While a gate runs, its step and the ones before it stay open
+            // (the run keeps going; coming back shows it in progress); the
+            // steps after it are closed until the result lands.
+            const reachable = runningStep === null ? done : s.no <= runningStep && (done || s.no === runningStep)
             const jump =
-              done && !isActive && phase !== "running"
+              reachable && !isActive
                 ? () => {
                     setStep(s.no)
                     setPhase(phaseForStep(s.no))
@@ -947,6 +1036,22 @@ export function ReviewWizard({ existing, initialRun }: { existing?: Claim; initi
       )}
 
       {error && <p className="text-destructive mt-4 text-sm">{error}</p>}
+
+      {runningStep !== null && step !== runningStep && (
+        <button
+          type="button"
+          onClick={() => {
+            setStep(runningStep)
+            setPhase("running")
+          }}
+          className="border-primary/30 bg-primary/5 text-primary hover:bg-primary/10 mt-4 flex w-full items-center gap-2 rounded-lg border px-3 py-2 text-start text-sm transition"
+        >
+          <Loader2 className="size-4 shrink-0 animate-spin" />
+          <span>
+            {t(`Step ${runningStep} is being analysed — the later steps open when it finishes.`, `الخطوة ${runningStep} قيد التحليل — تُفتح الخطوات التالية عند اكتماله.`)}
+          </span>
+        </button>
+      )}
 
       {phase === "running" && step <= 5 && <Runner stepNo={step as GateStepNo} />}
 
@@ -1095,7 +1200,7 @@ export function ReviewWizard({ existing, initialRun }: { existing?: Claim; initi
             <Button
               size="lg"
               onClick={() => analyze(1)}
-              disabled={extracting || (!invoiceFile && !stagedName("invoice"))}
+              disabled={busy || extracting || (!invoiceFile && !stagedName("invoice"))}
             >
               <Sparkles />
               {t("Analyze invoice", "تحليل الفاتورة")}
@@ -1483,7 +1588,7 @@ export function ReviewWizard({ existing, initialRun }: { existing?: Claim; initi
           )}
 
           <div className="flex justify-end">
-            <Button size="lg" onClick={() => analyze(2)} disabled={coExtracting || boqExtracting}>
+            <Button size="lg" onClick={() => analyze(2)} disabled={busy || coExtracting || boqExtracting}>
               <Sparkles />
               {t("Match against contract", "المطابقة مع العقد")}
             </Button>
@@ -1586,7 +1691,7 @@ export function ReviewWizard({ existing, initialRun }: { existing?: Claim; initi
           </Section>
 
           <div className="flex justify-end">
-            <Button size="lg" onClick={() => analyze(3)}>
+            <Button size="lg" onClick={() => analyze(3)} disabled={busy}>
               <Sparkles />
               {t("Run three-way match", "تشغيل المطابقة الثلاثية")}
             </Button>
@@ -1686,7 +1791,7 @@ export function ReviewWizard({ existing, initialRun }: { existing?: Claim; initi
                 {t("No contract end date (step 2) — delay inference will be skipped.", "لا يوجد تاريخ نهاية للعقد (الخطوة ٢) — سيُتجاوز استنتاج التأخير.")}
               </p>
             )}
-            <Button size="lg" onClick={() => analyze(4)}>
+            <Button size="lg" onClick={() => analyze(4)} disabled={busy}>
               <Sparkles />
               {t("Run final check", "تشغيل الفحص النهائي")}
             </Button>
@@ -1873,7 +1978,7 @@ export function ReviewWizard({ existing, initialRun }: { existing?: Claim; initi
                 )}
               </p>
             )}
-            <Button size="lg" onClick={() => analyze(5)} disabled={!ro && (attachExtracting || missingDocs.length > 0)}>
+            <Button size="lg" onClick={() => analyze(5)} disabled={busy || (!ro && (attachExtracting || missingDocs.length > 0))}>
               <Sparkles />
               {t("Run final checks", "الفحوصات النهائية")}
             </Button>
@@ -2007,26 +2112,48 @@ export function ReviewWizard({ existing, initialRun }: { existing?: Claim; initi
   )
 }
 
-/** /submit — fresh guided intake. */
-export function SubmitClaimPage() {
-  return <ReviewWizard />
+/** /submit and /claims/:id — ONE route element for both, so the wizard a
+ *  fresh intake mounted at /submit survives the URL change to its claim's
+ *  page: React keeps the instance when the element type and key are the
+ *  same across the two routes. A fresh intake renders the blank wizard; the
+ *  moment it creates its claim the URL is replaced with /claims/<id> and the
+ *  same instance keeps running (its id is remembered here). Any other id —
+ *  a link from the list, a refresh — loads the claim and resumes it at its
+ *  persisted step. */
+export function ClaimPage() {
+  const { id } = useParams()
+  const navigate = useNavigate()
+  const liveId = React.useRef<string | null>(null)
+  const onCreated = React.useCallback(
+    (created: string) => {
+      liveId.current = created
+      navigate(`/claims/${created}`, { replace: true })
+    },
+    [navigate]
+  )
+  if (!id) liveId.current = null // back on /submit: whatever is mounted is a fresh intake again
+  if (!id || id === liveId.current) return <ReviewWizard key="live" onCreated={onCreated} />
+  return <ClaimDetailPage id={id} />
 }
 
-/** /claims/:id — the same wizard, resumed at the claim's persisted step. */
-export function ClaimDetailPage() {
-  const { id = "" } = useParams()
+/** A claim by id: the same wizard, resumed at the claim's persisted step. */
+function ClaimDetailPage({ id }: { id: string }) {
   const { t } = useLang()
   const [claim, setClaim] = React.useState<Claim | null>(null)
   const [run, setRun] = React.useState<RunResult | null | undefined>(undefined)
+  const [running, setRunning] = React.useState<RunStatus | null>(null)
   const [error, setError] = React.useState("")
 
   React.useEffect(() => {
     setClaim(null)
     setRun(undefined)
-    Promise.all([api.claim(id), api.latestRun(id)])
-      .then(([c, r]) => {
+    // A run in flight on the server (the page reloaded mid-analysis) is
+    // part of the claim's state: the wizard opens on that step, running.
+    Promise.all([api.claim(id), api.latestRun(id), api.runStatus(id).catch(() => null)])
+      .then(([c, r, s]) => {
         setClaim(c)
         setRun(r)
+        setRunning(s)
       })
       .catch((e) => setError(String(e)))
   }, [id])
@@ -2034,5 +2161,5 @@ export function ClaimDetailPage() {
   if (error) return <p className="text-destructive text-sm">{error}</p>
   if (!claim || run === undefined)
     return <p className="text-muted-foreground text-sm">{t("Loading…", "جارٍ التحميل…")}</p>
-  return <ReviewWizard key={id} existing={claim} initialRun={run} />
+  return <ReviewWizard key={id} existing={claim} initialRun={run} initialRunning={running} />
 }
