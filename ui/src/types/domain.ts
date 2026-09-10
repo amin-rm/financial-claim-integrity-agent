@@ -27,7 +27,7 @@ export interface Claim {
   vendor_account: string
   vendor_name_ar: string
   vendor_name_en: string
-  contract_value: number // base, excl. VAT — same basis as BoQ line prices
+  contract_value: number // as the reviewer typed it — D365's figure, VAT-inclusive on the client's claims; the rules settle the basis against the contract document
   contract_kind: ContractKind
   contract_end_date: string // contractual completion / delivery date
   claim_amount_base: number
@@ -46,6 +46,17 @@ export interface Claim {
   /** Guided-review annotations, filled by the API from the progress store. */
   review_step: number // 0 = not started, 1-5 = at that wizard step, 6 = completed
   latest_verdict: Verdict | null
+  contract_read: ContractValueRead | null // the latest run's read of the contract value, both sides of VAT; null until a run read the contract
+}
+
+/** The contract document's value on both sides of VAT as the latest run read
+ *  it — shown beside the typed header figure so one number never stands alone. */
+export interface ContractValueRead {
+  value_base: number
+  value_with_vat: number
+  value_base_derived: boolean // the contract printed ONE VAT-inclusive figure; the base is that ÷ 1.15
+  source_file?: string
+  page?: number
 }
 
 export interface InvoiceLine {
@@ -171,7 +182,9 @@ export interface ContractDoc {
   contract_no: string
   start_date: string
   end_date: string
-  value_base: number
+  value_base: number // excl. VAT — printed, or derived (see value_base_derived)
+  value_with_vat?: number // as printed incl. VAT; 0 = not printed
+  value_base_derived?: boolean // the contract printed one VAT-inclusive figure; the base is that ÷ 1.15
   penalty_terms: PenaltyTerm[]
   term?: ContractTerm | null
   end_date_derived?: EndDateDerivation | null // set when end_date was computed, never when printed

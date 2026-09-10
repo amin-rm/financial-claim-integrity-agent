@@ -22,6 +22,7 @@ from app.domain.models import (
     ClaimType,
     ContractDoc,
     ContractKind,
+    ContractValueRead,
     DetectedAttachment,
     InvoiceDoc,
     Penalty,
@@ -61,13 +62,18 @@ def _find_claim(claim_id: str) -> Claim | None:
     return submissions.get(claim_id) or get_source().get_claim(claim_id)
 
 
-def _annotate(claim: Claim, steps: dict[str, int] | None = None, verdicts: dict[str, str] | None = None) -> Claim:
+def _annotate(
+    claim: Claim, steps: dict[str, int] | None = None, verdicts: dict[str, str] | None = None, contract_reads: dict[str, dict] | None = None
+) -> Claim:
     """Fill the guided-review annotations from the progress/runs store."""
     steps = store.progress_map() if steps is None else steps
     verdicts = store.verdict_map() if verdicts is None else verdicts
+    contract_reads = store.contract_read_map() if contract_reads is None else contract_reads
     claim.review_step = steps.get(claim.id, 0)
     verdict = verdicts.get(claim.id)
     claim.latest_verdict = Verdict(verdict) if verdict else None
+    read = contract_reads.get(claim.id)
+    claim.contract_read = ContractValueRead.model_validate(read) if read else None
     return claim
 
 
@@ -78,9 +84,9 @@ def list_stages() -> list[Stage]:
 
 @router.get("/claims", response_model=list[Claim])
 def list_claims() -> list[Claim]:
-    steps, verdicts = store.progress_map(), store.verdict_map()
+    steps, verdicts, reads = store.progress_map(), store.verdict_map(), store.contract_read_map()
     # newest submissions first, then the static ERP claims
-    return [_annotate(c, steps, verdicts) for c in submissions.list_claims()[::-1] + get_source().list_claims()]
+    return [_annotate(c, steps, verdicts, reads) for c in submissions.list_claims()[::-1] + get_source().list_claims()]
 
 
 @router.get("/claims/{claim_id}", response_model=Claim)

@@ -25,6 +25,7 @@ import {
 
 import { AttachmentCards, REQUIRED_ATTACHMENTS } from "@/components/AttachmentCards"
 import { ChangeOrderCard } from "@/components/ChangeOrderCard"
+import { ContractValueNote, ContractValuePair, contractValueBasis, type ContractValueSource } from "@/components/ContractValueBasis"
 import { FindingCard } from "@/components/FindingCard"
 import { LineItemsTable } from "@/components/LineItemsTable"
 import { PenaltyTermsCard } from "@/components/PenaltyTermsCard"
@@ -380,10 +381,15 @@ export function ReviewWizard({
     setBoqExtracting(true)
     try {
       const read = await api.extractBoq(all)
-      // The contract's own printed pre-VAT value is the ceiling; the summed
-      // BoQ lines only stand in when no header value was read (a bare BoQ
-      // upload) — a long BoQ's sum carries recap/duplicate rows.
-      const printed = read?.contract?.value_base ?? 0
+      // The contract's own printed value is the suggestion — the figure as
+      // the contract states it (SDB's article 4 prints ONE figure, VAT-
+      // inclusive, and D365's header carries that same figure), so the
+      // reviewer recognises the number on the page; the rules settle the
+      // basis and the note under the field shows the other side of VAT. The
+      // summed BoQ lines only stand in when no header value was read (a bare
+      // BoQ upload) — a long BoQ's sum carries recap/duplicate rows.
+      const con = read?.contract
+      const printed = (con?.value_with_vat ?? 0) > 0 ? (con?.value_with_vat ?? 0) : (con?.value_base ?? 0)
       const total = printed > 0 ? printed : (read?.boq ?? []).reduce((sum, l) => sum + l.unit_price * l.quantity, 0)
       if (total > 0) {
         if (!(parseFloat(fields.contract_value) > 0)) {
@@ -520,6 +526,11 @@ export function ReviewWizard({
   // -- pipeline state --------------------------------------------------------
   const [claim, setClaim] = React.useState<Claim | null>(existing ?? null)
   const [run, setRun] = React.useState<RunResult | null>(initialRun ?? null)
+  // The contract document's value on both sides of VAT — the step-2 read,
+  // else the run's read, else the API's annotation of the last run — so the
+  // typed figure is never shown without its counterpart.
+  const valueRead: ContractValueSource = contractRead ?? run?.extracted?.contract ?? existing?.contract_read ?? null
+  const originalBase = contractValueBasis(originalValue, valueRead).base
 
   React.useEffect(() => {
     api.stages().then(setStages).catch((e) => setError(String(e)))
@@ -681,6 +692,7 @@ export function ReviewWizard({
       // The run's read is the authority on the change orders from here on
       // (every file, de-duplicated by number, with the staged file names).
       if (result.extracted?.change_orders?.length) setCoOrders(result.extracted.change_orders)
+      if (result.extracted?.contract) setContractRead(result.extracted.contract)
       // The reviewer may have stepped back to look at an earlier step while
       // this ran: only the running step's own view flips to its results.
       if (stepRef.current === stepNo) setPhase("results")
@@ -719,6 +731,7 @@ export function ReviewWizard({
           if (r) {
             setRun(r)
             if (r.extracted?.change_orders?.length) setCoOrders(r.extracted.change_orders)
+            if (r.extracted?.contract) setContractRead(r.extracted.contract)
           }
           if (stepRef.current === stepNo) setPhase("results")
           setMaxStep((m) => Math.max(m, stepNo) as StepNo)
@@ -881,7 +894,7 @@ export function ReviewWizard({
             label={t("Claim type", "نوع المستخلص")}
             value={existing.claim_type === "final" ? t("Final", "نهائي") : existing.claim_type === "first" ? t("First payment", "دفعة أولى") : t("Periodic", "دوري")}
           />
-          <Meta label={t("Contract value (base)", "قيمة العقد (قبل الضريبة)")} value={formatMoney(existing.contract_value)} />
+          <Meta label={t("Contract value", "قيمة العقد")} value={<ContractValuePair value={existing.contract_value} read={valueRead} />} />
           <Meta label={t("Claim (incl. VAT)", "المبلغ شامل الضريبة")} value={formatMoney(existing.claim_amount_total)} />
         </div>
       )}
@@ -1138,8 +1151,9 @@ export function ReviewWizard({
               <Field label={t("Project name", "اسم المشروع")}>
                 <input className={inputCls} disabled={ro} value={fields.project_name_en} onChange={set("project_name_en")} />
               </Field>
-              <Field label={t("Contract value (base)", "قيمة العقد (قبل الضريبة)")}>
+              <Field label={t("Contract value (as stated in the contract / D365)", "قيمة العقد (كما هي في العقد / D365)")}>
                 <input className={inputCls} disabled={ro} type="number" step="any" min="0" value={fields.contract_value} onChange={set("contract_value")} />
+                <ContractValueNote typed={originalValue} read={valueRead} />
               </Field>
             </div>
           </Section>
@@ -1301,7 +1315,7 @@ export function ReviewWizard({
                   )
                 )}
               </div>
-              <Field label={t("Contract value (base)", "قيمة العقد (قبل الضريبة)")}>
+              <Field label={t("Contract value (as stated in the contract / D365)", "قيمة العقد (كما هي في العقد / D365)")}>
                 <input
                   className={inputCls}
                   disabled={ro}
@@ -1311,11 +1325,12 @@ export function ReviewWizard({
                   value={fields.contract_value}
                   onChange={set("contract_value")}
                 />
+                <ContractValueNote typed={originalValue} read={valueRead} />
                 {coValued.length > 0 && originalValue > 0 && (
                   <span className="text-muted-foreground mt-1 block text-xs tabular-nums" title={t("Computed from the change orders read below; the field keeps the original value.", "محسوبة من أوامر التغيير المقروءة أدناه؛ ويحتفظ الحقل بالقيمة الأصلية.")}>
                     {t(
-                      `Contract value after change orders: ${formatMoney(originalValue + coTotalBase)} (original ${formatMoney(originalValue)}, change orders ${coTotalBase >= 0 ? "+" : "−"}${formatMoney(Math.abs(coTotalBase))})`,
-                      `قيمة العقد بعد أوامر التغيير: ${formatMoney(originalValue + coTotalBase)} (الأصلية ${formatMoney(originalValue)}، أوامر التغيير ${coTotalBase >= 0 ? "+" : "−"}${formatMoney(Math.abs(coTotalBase))})`
+                      `Contract value after change orders (before VAT): ${formatMoney(originalBase + coTotalBase)} (original ${formatMoney(originalBase)}, change orders ${coTotalBase >= 0 ? "+" : "−"}${formatMoney(Math.abs(coTotalBase))})`,
+                      `قيمة العقد بعد أوامر التغيير (قبل الضريبة): ${formatMoney(originalBase + coTotalBase)} (الأصلية ${formatMoney(originalBase)}، أوامر التغيير ${coTotalBase >= 0 ? "+" : "−"}${formatMoney(Math.abs(coTotalBase))})`
                     )}
                     <span className="block">
                       {t(

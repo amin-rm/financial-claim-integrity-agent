@@ -93,3 +93,32 @@ def test_the_original_with_vat_for_the_coc_check_is_still_the_printed_figure():
     am = engine.amended_contract(_claim(8508534.90, DOC))
     assert am.original == 7398726.0 and am.header_with_vat == 8508534.90
     assert engine._original_with_vat(_claim(8508534.90, DOC), am)[0] == 8508534.90
+
+
+def test_the_claim_carries_the_latest_runs_contract_value_read(monkeypatch):
+    """The header value is typed as D365 states it (VAT-inclusive on the
+    client's claims); the API annotates every claim with the latest run's read
+    of the contract value on both sides of VAT, so the screens can show the
+    typed figure beside its counterpart instead of one unexplained number."""
+    from fastapi.testclient import TestClient
+
+    from app.domain.models import ClaimDocuments, RunResult
+    from app.main import app
+    from app.services import store, submissions
+
+    claim = Claim(id="VRM-T1", po_no="PO1", contract_value=12_000_000.0, claim_type=ClaimType.periodic, origin="submitted")
+    monkeypatch.setattr(submissions, "get", lambda cid: claim if cid == claim.id else None)
+    monkeypatch.setattr(submissions, "list_claims", lambda: [claim])
+    client = TestClient(app)
+    assert client.get(f"/api/claims/{claim.id}").json()["contract_read"] is None  # no run yet
+
+    docs = ClaimDocuments(contract=ContractDoc(contract_no="RFQ25/079", value_base=10_434_782.61, value_with_vat=12_000_000.0, value_base_derived=True, page=7, source_file="RFQ25-079.pdf"))
+    store.save_run(RunResult(claim_id=claim.id, extracted=docs))
+    read = client.get(f"/api/claims/{claim.id}").json()["contract_read"]
+    assert read == {"value_base": 10_434_782.61, "value_with_vat": 12_000_000.0, "value_base_derived": True, "source_file": "RFQ25-079.pdf", "page": 7}
+    listed = {c["id"]: c for c in client.get("/api/claims").json()}
+    assert listed[claim.id]["contract_read"]["value_with_vat"] == 12_000_000.0
+
+    # a run whose contract read is empty (nothing filed yet) annotates nothing
+    store.save_run(RunResult(claim_id=claim.id, extracted=ClaimDocuments()))
+    assert client.get(f"/api/claims/{claim.id}").json()["contract_read"] is None

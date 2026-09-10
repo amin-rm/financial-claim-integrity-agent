@@ -262,6 +262,19 @@ class EndDateDerivation(BaseModel):
     by: str = "term"  # term = anchor + ContractDoc.term; model = the reconcile model's stated basis, verified
 
 
+class ContractValueRead(BaseModel):
+    """The contract document's value on both sides of VAT, as the latest run
+    read it — the guided-review annotation the header and list screens show
+    beside the figure the reviewer typed (`value_base_derived`: the contract
+    printed one VAT-inclusive figure and the base is that ÷ 1.15)."""
+
+    value_base: float = 0.0
+    value_with_vat: float = 0.0
+    value_base_derived: bool = False
+    source_file: str = ""
+    page: int = 0
+
+
 class ContractDoc(BaseModel):
     """Contract header as extracted from the contract / PO document."""
 
@@ -365,6 +378,10 @@ class Claim(BaseModel):
     # store (never authoritative on the ERP record itself).
     review_step: int = 0  # 0 = not started, 1-5 = at that wizard step, 6 = completed
     latest_verdict: Verdict | None = None
+    # The contract value as the latest run read it from the contract document,
+    # so the header figure (typed as D365 states it) can be shown next to its
+    # counterpart on the other side of VAT. None until a run read the contract.
+    contract_read: ContractValueRead | None = None
 
 
 class QrField(BaseModel):

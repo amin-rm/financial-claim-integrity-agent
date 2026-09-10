@@ -2,6 +2,7 @@ import * as React from "react"
 import { Link } from "react-router-dom"
 import { Database, FilePlus2, ReceiptText, Sparkles } from "lucide-react"
 
+import { ContractValuePair } from "@/components/ContractValueBasis"
 import { StatusPill } from "@/components/StatusPill"
 import { Button } from "@/components/ui/button"
 import { useLang } from "@/lib/i18n"
@@ -117,7 +118,7 @@ export function ClaimsListPage() {
               <th className="p-3 text-start font-medium">{t("Vendor", "اسم المورد")}</th>
               <th className="p-3 text-start font-medium">{t("Project", "اسم المشروع")}</th>
               <th className="p-3 text-start font-medium">{t("PO", "أمر الشراء")}</th>
-              <th className="p-3 text-end font-medium">{t("Contract value (base)", "قيمة العقد (قبل الضريبة)")}</th>
+              <th className="p-3 text-end font-medium">{t("Contract value", "قيمة العقد")}</th>
               <th className="p-3 text-end font-medium">{t("Claim (incl. VAT)", "مبلغ المطالبة (شامل الضريبة)")}</th>
               <th className="p-3 text-start font-medium">{t("Review status", "حالة المراجعة")}</th>
             </tr>
@@ -143,7 +144,9 @@ export function ClaimsListPage() {
                 <td className="p-3">{pick(c.vendor_name_en, c.vendor_name_ar)}</td>
                 <td className="max-w-72 truncate p-3">{pick(c.project_name_en, c.project_name_ar)}</td>
                 <td className="p-3">{c.po_no}</td>
-                <td className="p-3 text-end tabular-nums">{formatMoney(c.contract_value)}</td>
+                <td className="p-3 text-end tabular-nums">
+                  <ContractValuePair value={c.contract_value} read={c.contract_read} />
+                </td>
                 <td className="p-3 text-end tabular-nums">{formatMoney(c.claim_amount_total)}</td>
                 <td className="p-3">
                   <ReviewStatus claim={c} />

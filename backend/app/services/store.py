@@ -121,6 +121,25 @@ def verdict_map() -> dict[str, str]:
     return dict(_db().execute("SELECT claim_id, verdict FROM runs").fetchall())
 
 
+def contract_read_map() -> dict[str, dict]:
+    """claim id → the latest run's read of the contract value (both sides of
+    VAT, and whether the base was derived), pulled straight out of the stored
+    JSON so the claims list does not load every run."""
+    rows = _db().execute(
+        "SELECT claim_id, json_extract(data, '$.extracted.contract.value_base'), "
+        "json_extract(data, '$.extracted.contract.value_with_vat'), "
+        "json_extract(data, '$.extracted.contract.value_base_derived'), "
+        "json_extract(data, '$.extracted.contract.source_file'), "
+        "json_extract(data, '$.extracted.contract.page') FROM runs "
+        "WHERE json_extract(data, '$.extracted.contract') IS NOT NULL"
+    ).fetchall()
+    return {
+        cid: {"value_base": base or 0.0, "value_with_vat": total or 0.0, "value_base_derived": bool(derived), "source_file": src or "", "page": page or 0}
+        for cid, base, total, derived, src, page in rows
+        if (base or 0) > 0 or (total or 0) > 0
+    }
+
+
 # ---------------------------------------------------------------- progress
 def set_progress(claim_id: str, step: int) -> None:
     with _lock:
