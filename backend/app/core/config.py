@@ -62,6 +62,14 @@ class Settings(BaseSettings):
     # model re-read is NOT a witness for thin digits (measured 2026-09-04);
     # the OCR is. About a cent per scanned document.
     gpt_vision_scan_witness: bool = True
+    # The focused BoQ pass (extraction/boq_pass.py): after the wide read of a
+    # contract, its bill-of-quantities pages — located from the wide read's
+    # own row provenance plus text-layer price anchors — are read again in
+    # one/two-page units with a table-only prompt, two passes merged row by
+    # row, digits hinted from the text layer (or a CU OCR for a scan). The
+    # focused rows replace the wide read's rows on those pages when they sum
+    # to the printed total or are at least as many. Never fewer rows.
+    gpt_vision_boq_pass: bool = True
     # Disk cache of model reads (gpt_vision / gpt_attachments / gpt_reconcile).
     # Off: every run re-reads the documents — what the demo should show.
     extraction_cache: bool = False

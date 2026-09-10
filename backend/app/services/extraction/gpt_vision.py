@@ -1379,7 +1379,7 @@ def read_stamp(*, max_pages: int | None = None) -> str:
     return (
         f"{READ_SYSTEM}\x00{KEY_FIELDS_SYSTEM}\x00{vision_model()}\x00{s.gpt_vision_chunk_pages}\x00{max_pages or 0}"
         f"\x00img{s.gpt_vision_render_dpi}\x00passes{s.gpt_vision_passes}/{s.gpt_vision_consensus_max_pages}"
-        f"\x00verify{int(s.gpt_vision_verify)}\x00text{int(s.gpt_vision_text_layer)}\x00scan{int(s.gpt_vision_scan_witness)}\x00readhint1\x00value2"
+        f"\x00verify{int(s.gpt_vision_verify)}\x00text{int(s.gpt_vision_text_layer)}\x00scan{int(s.gpt_vision_scan_witness)}\x00boq{int(s.gpt_vision_boq_pass)}\x00readhint1\x00value2"
     )
 
 
@@ -1466,13 +1466,28 @@ def read_file(path: Path, doc_type: str, *, max_pages: int | None = None, client
     if cached is not None:
         return stamp_source(cached, path.name, doc_type)
     s = get_settings()
+    client = client or make_client()
     units = build_units(path, doc_type, chunk_pages=s.gpt_vision_chunk_pages, max_pages=max_pages)
-    reads = _read_units(units, client or make_client())
+    reads = _read_units(units, client)
     if any(r is None for r in reads):
         raise RuntimeError(f"GPT reader: {path.name} could not be read completely")
-    merged = merge_reads([r for r in reads if r])
+    merged = _boq_pass(path, doc_type, merge_reads([r for r in reads if r]), client)
     _store_cache(cache, merged)
     return stamp_source(merged, path.name, doc_type)
+
+
+def _boq_pass(path: Path, doc_type: str, merged: dict[str, Any], client: Any) -> dict[str, Any]:
+    """The focused BoQ pass on a contract read (extraction/boq_pass.py); the
+    wide read stands whenever the pass has nothing to add or fails."""
+    if doc_type != "contract_boq" or not get_settings().gpt_vision_boq_pass:
+        return merged
+    from app.services.extraction import boq_pass
+
+    try:
+        return boq_pass.refine(path, merged, client)
+    except Exception:
+        logger.exception("boq pass failed on %s — wide read stands", path.name)
+        return merged
 
 
 def read_files(files: list[tuple[Path, str]]) -> list[dict[str, Any] | None]:
@@ -1506,14 +1521,15 @@ def read_files(files: list[tuple[Path, str]]) -> list[dict[str, Any] | None]:
         return results
 
     all_units = [u for _, _, units in pending for u in units]
-    reads = _read_units(all_units, make_client())
+    client = make_client()
+    reads = _read_units(all_units, client)
     pos = 0
     for i, path, units in pending:
         file_reads = reads[pos : pos + len(units)]
         pos += len(units)
         if any(r is None for r in file_reads):
             continue  # a missing chunk would silently drop lines — treat the file as unread
-        merged = merge_reads([r for r in file_reads if r])
+        merged = _boq_pass(path, units[0].doc_type, merge_reads([r for r in file_reads if r]), client)
         _store_cache(_file_cache_key(path, path.read_bytes(), max_pages=None), merged)
         results[i] = stamp_source(merged, path.name, units[0].doc_type)
     return results
