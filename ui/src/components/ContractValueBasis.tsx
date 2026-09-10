@@ -43,47 +43,23 @@ function round2(v: number): number {
   return Math.round(v * 100) / 100
 }
 
-/** The line under the contract-value input: which side of VAT the typed
- *  figure is, and its counterpart — so the reviewer who sees 12,000,000 in
- *  the contract and 10,434,782.61 on screen knows both are the same value. */
+/** The line under the contract-value input: what the contract says, on both
+ *  sides of VAT — so the reviewer who sees 12,000,000 on the page and
+ *  10,434,782.61 on screen knows they are the same value. Nothing until a
+ *  contract has been read. */
 export function ContractValueNote({ typed, read, className }: { typed: number; read: ContractValueSource; className?: string }) {
   const { t } = useLang()
-  if (!(typed > 0)) return null
-  const b = contractValueBasis(typed, read)
-  const cls = cn("text-muted-foreground mt-1 block text-xs tabular-nums", className)
-  if (b.basis === "with_vat") {
-    return (
-      <span className={cls}>
-        {t(
-          `Includes 15% VAT · before VAT: ${formatMoney(b.base)} — ${b.derived ? "derived from the printed figure ÷ 1.15" : "as printed in the contract"}. The ceiling and the BoQ matching use the before-VAT figure.`,
-          `شامل ضريبة القيمة المضافة 15٪ · قبل الضريبة: ${formatMoney(b.base)} — ${b.derived ? "محسوبة من الرقم المطبوع ÷ 1.15" : "كما هي مطبوعة في العقد"}. الحد الأقصى ومطابقة جدول الكميات يعتمدان قيمة ما قبل الضريبة.`
-        )}
-      </span>
-    )
-  }
-  if (b.basis === "base") {
-    return (
-      <span className={cls}>
-        {t(
-          `Before VAT · incl. VAT: ${formatMoney(b.withVat)} — ${b.documentWithVat > 0 ? "as printed in the contract" : "at 15%"}.`,
-          `قبل الضريبة · شامل الضريبة: ${formatMoney(b.withVat)} — ${b.documentWithVat > 0 ? "كما هي مطبوعة في العقد" : "بنسبة 15٪"}.`
-        )}
-      </span>
-    )
-  }
-  if (b.documentBase > 0 || b.documentWithVat > 0) {
-    return (
-      <span className={cls}>
-        {t(
-          `Contract document: ${formatMoney(b.documentBase)} before VAT · ${formatMoney(b.documentWithVat)} incl. VAT${b.derived ? " (before-VAT figure derived ÷ 1.15)" : ""}. A figure matching neither is taken as before VAT.`,
-          `مستند العقد: ${formatMoney(b.documentBase)} قبل الضريبة · ${formatMoney(b.documentWithVat)} شامل الضريبة${b.derived ? " (قيمة ما قبل الضريبة محسوبة ÷ 1.15)" : ""}. القيمة التي لا تطابق أيًّا منهما تُعامل كقيمة قبل الضريبة.`
-        )}
-      </span>
-    )
-  }
+  const withVat = read?.value_with_vat ?? 0
+  const base = read?.value_base ?? 0
+  if (!(withVat > 0 || base > 0)) return null
+  const b = contractValueBasis(typed > 0 ? typed : withVat || base, read)
+  const total = withVat > 0 ? withVat : b.withVat
+  const before = base > 0 ? base : b.base
   return (
-    <span className={cls}>
-      {t(`Taken as before VAT · incl. VAT at 15%: ${formatMoney(b.withVat)}.`, `تُعامل كقيمة قبل الضريبة · شامل الضريبة بنسبة 15٪: ${formatMoney(b.withVat)}.`)}
+    <span className={cn("text-muted-foreground mt-1 block text-xs tabular-nums", className)}>
+      {withVat > 0
+        ? t(`Read from the contract: ${formatMoney(total)} including VAT (${formatMoney(before)} before VAT).`, `مقروءة من العقد: ${formatMoney(total)} شامل الضريبة (${formatMoney(before)} قبل الضريبة).`)
+        : t(`Read from the contract: ${formatMoney(before)} before VAT (${formatMoney(total)} including VAT).`, `مقروءة من العقد: ${formatMoney(before)} قبل الضريبة (${formatMoney(total)} شامل الضريبة).`)}
     </span>
   )
 }
@@ -96,7 +72,8 @@ export function ContractValuePair({ value, read, className }: { value: number; r
   let sub = ""
   if (value > 0 && b.basis === "with_vat") sub = t(`incl. VAT · before VAT ${formatMoney(b.base)}`, `شامل الضريبة · قبل الضريبة ${formatMoney(b.base)}`)
   else if (value > 0 && b.basis === "base") sub = t(`before VAT · incl. VAT ${formatMoney(b.withVat)}`, `قبل الضريبة · شامل الضريبة ${formatMoney(b.withVat)}`)
-  else if (value > 0 && read) sub = t(`contract prints ${formatMoney(b.documentWithVat || b.documentBase)}`, `العقد يطبع ${formatMoney(b.documentWithVat || b.documentBase)}`)
+  else if (value > 0 && read && b.documentWithVat > 0) sub = t(`contract: ${formatMoney(b.documentWithVat)} incl. VAT`, `العقد: ${formatMoney(b.documentWithVat)} شامل الضريبة`)
+  else if (value > 0 && read && b.documentBase > 0) sub = t(`contract: ${formatMoney(b.documentBase)} before VAT`, `العقد: ${formatMoney(b.documentBase)} قبل الضريبة`)
   return (
     <span className={cn("inline-block tabular-nums", className)}>
       <span className="block">{formatMoney(value)}</span>
