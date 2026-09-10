@@ -32,3 +32,4 @@ ui/build.log
 
 # Word documents kept next to the repo (demo guides) are not source
 *.docx
+scripts/.dryrun_cache/
