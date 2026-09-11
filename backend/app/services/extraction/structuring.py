@@ -168,6 +168,8 @@ def _parse_json(text: str) -> dict:
 
 def structure_documents(markdown_by_file: list[tuple[str, str, str]]) -> ClaimDocuments:
     """markdown_by_file: (file_name, doc_type_hint, markdown) per successfully OCR'd file."""
+    from app.services.extraction.gpt_vision import no_prompt_cache
+
     s = get_settings()
     client = OpenAI(api_key=s.azure_openai_api_key, base_url=s.azure_openai_base_url)
     corpus = "\n\n".join(
@@ -188,7 +190,7 @@ def structure_documents(markdown_by_file: list[tuple[str, str, str]]) -> ClaimDo
     ]
     last_error = ""
     for _ in range(2):  # one repair retry on schema mismatch
-        response = client.chat.completions.create(model=s.azure_openai_model, messages=messages)
+        response = client.chat.completions.create(model=s.azure_openai_model, messages=messages, **no_prompt_cache(s.azure_openai_model))
         raw = response.choices[0].message.content or ""
         try:
             data = _parse_json(raw)

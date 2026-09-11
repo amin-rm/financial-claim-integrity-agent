@@ -572,6 +572,23 @@ def make_client():
     return OpenAI(api_key=s.azure_openai_api_key, base_url=s.azure_openai_base_url, timeout=s.gpt_vision_timeout_seconds)
 
 
+def no_prompt_cache(model: str) -> dict[str, Any]:
+    """Request options that keep a call out of the prompt cache. From the
+    GPT-5.6 family on, Azure bills every token WRITTEN to the cache at a
+    rate above plain input, and the default "implicit" mode writes each
+    request's whole prompt — while the reader's prompts (fresh page images
+    every call) are never read back: on 2026-09-11 the cache-write meters
+    were 94% of the day's bill and cache reads earned $0.95. Explicit mode
+    with no breakpoints neither writes nor reads (Microsoft: "doesn't use
+    prompt caching or incur cache-write charges"). Sent as extra_body so
+    both APIs and older SDKs take it; empty for models before 5.6, which
+    reject the parameter."""
+    m = re.search(r"gpt-(\d+)(?:\.(\d+))?", model or "")
+    if not m or (int(m.group(1)), int(m.group(2) or 0)) < (5, 6):
+        return {}
+    return {"extra_body": {"prompt_cache_options": {"mode": "explicit"}}}
+
+
 def vision_model() -> str:
     s = get_settings()
     return s.gpt_vision_model or s.azure_openai_model
@@ -629,6 +646,7 @@ def call_json(
                 {"role": "user", "content": content},
             ],
             "max_output_tokens": cap,
+            **no_prompt_cache(model),
         }
         if effort:
             kwargs["reasoning"] = {"effort": effort}

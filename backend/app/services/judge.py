@@ -66,6 +66,7 @@ class GptJudge:
         from openai import OpenAI
 
         from app.core.config import get_settings as _s
+        from app.services.extraction.gpt_vision import no_prompt_cache
 
         baseline = MockJudge().judge(claim, gates)
         findings = [
@@ -132,11 +133,12 @@ class GptJudge:
                     model=settings.azure_openai_model,
                     messages=messages,
                     **({"reasoning_effort": settings.gpt_judge_effort} if settings.gpt_judge_effort else {}),
+                    **no_prompt_cache(settings.azure_openai_model),
                 )
             except Exception:
                 if not settings.gpt_judge_effort:
                     raise
-                response = client.chat.completions.create(model=settings.azure_openai_model, messages=messages)
+                response = client.chat.completions.create(model=settings.azure_openai_model, messages=messages, **no_prompt_cache(settings.azure_openai_model))
             raw = (response.choices[0].message.content or "").strip()
             start, end = raw.find("{"), raw.rfind("}")
             data = json.loads(raw[start : end + 1])
