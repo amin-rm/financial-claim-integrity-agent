@@ -174,13 +174,30 @@ def test_a_2025_format_cr_beside_the_old_regional_one_is_the_current_one():
     old = DetectedAttachment(file_name="cr-old.pdf", doc_key="commercial registration", fields={"cr_number": "1010829113", "issue_date": "2021-05-10", "expiry_date": "2025-05-09"})
     new = DetectedAttachment(file_name="cr-new.pdf", doc_key="commercial registration", fields={"unified_number": "7030999093", "issue_date": "2025-06-01"})
     out = CHECKS["attachment_certificates_valid"](_claim([old, new], claim_date="2026-06-01"), {})
-    assert out.ok is None  # nothing comparable on the current certificate
-    assert out.evidence is None or "cr-old.pdf" not in str(out.evidence.get("vendor_file"))
+    assert out.ok is True, out.detail_en  # the 2025-format certificate is current as filed
+    assert [e["file"] for e in out.evidence["vendor_file"]] == ["cr-new.pdf"]
 
     # with a dated zakat certificate beside them the check runs, and the old CR is not "expired"
     out = CHECKS["attachment_certificates_valid"](_claim([old, new, _att("zakat certificate", expiry_date="2026-12-31")], claim_date="2026-06-01"), {})
     assert out.ok is True, out.detail_en
     assert [e["file"] for e in out.evidence["superseded"]] == ["cr-old.pdf"]
+
+
+def test_a_2025_format_cr_is_current_on_its_own():
+    """The one-page certificate under the 2025 Commercial Register Law
+    prints the unified number and no expiry — the register no longer
+    expires. Alone in the file it passes as a valid certificate, plainly;
+    an old-format certificate with no readable expiry stays uncompared."""
+    from app.domain.models import DetectedAttachment
+
+    new = DetectedAttachment(file_name="cr-new.pdf", doc_key="commercial registration", page=1, fields={"unified_number": "7030999093", "issue_date": "2025-06-01"})
+    out = CHECKS["attachment_certificates_valid"](_claim([new], claim_date="2026-06-01"), {})
+    assert out.ok is True
+    assert out.detail_en == "All certificates valid as of 2026-06-01."
+    assert out.evidence["vendor_file"] == [{"document": "commercial registration", "file": "cr-new.pdf", "page": 1, "unified_number": "7030999093", "issue_date": "2025-06-01"}]
+
+    legacy = DetectedAttachment(file_name="cr-old.pdf", doc_key="commercial registration", fields={"cr_number": "1010829113"})
+    assert CHECKS["attachment_certificates_valid"](_claim([legacy], claim_date="2026-06-01"), {}).ok is None
 
 
 def test_hijri_printed_expiry_is_left_to_the_human_eye():

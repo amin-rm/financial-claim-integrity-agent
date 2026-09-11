@@ -2333,6 +2333,12 @@ def attachment_certificates_valid(claim: Claim, params: dict) -> CheckOutcome:
     for a in current:
         printed = a.fields.get("expiry_date", "")
         d = _parse_date(printed) if printed else None
+        if a.doc_key == "commercial registration" and not printed and a.fields.get("unified_number"):
+            # The 2025-format certificate (unified number, no expiry printed:
+            # the register no longer expires) is current as filed.
+            seen = True
+            evidence["vendor_file"].append(_doc_entry(a, unified_number=a.fields["unified_number"], **({"issue_date": a.fields["issue_date"]} if a.fields.get("issue_date") else {})))
+            continue
         if d is None or d.year < 1900:  # not printed, unparseable, or Hijri-printed
             continue
         seen = True
