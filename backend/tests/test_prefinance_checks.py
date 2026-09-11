@@ -446,3 +446,16 @@ def test_a_run_refiles_detections_stored_by_an_older_reader():
     assert findings["prefinance.identity_consistent"].severity.value == "ok", findings["prefinance.identity_consistent"].detail_en
     cr = next(a for a in result.extracted.detected_attachments if a.doc_key == "commercial registration")
     assert cr.fields == {"unified_number": "7030999093"}
+
+
+def test_an_expired_certificate_holds_the_claim_for_review_instead_of_rejecting():
+    """Zakat certificates renew every April for every December-year-end
+    vendor; an expired one is a document to request, not a claim defect —
+    the gate grades it warn (needs a human), never fail (reject)."""
+    from app.domain.models import Severity
+
+    claim = _claim([_att("zakat certificate", expiry_date="2026-01-31")], claim_date="2026-06-01")
+    run = run_rulepack("prefinance", "prefinance.yaml", claim)
+    finding = next(f for f in run.findings if f.rule_id == "prefinance.certificates_valid")
+    assert finding.severity is Severity.warn
+    assert "2026-01-31" in finding.detail_en

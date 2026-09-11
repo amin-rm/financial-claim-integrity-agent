@@ -49,5 +49,8 @@ rules:
     title_en: Certificates valid at the claim date
     title_ar: سريان الشهادات بتاريخ المطالبة
     check: attachment_certificates_valid
-    severity: fail
+    # An expired certificate is a curable document gap — the vendor asks
+    # ZATCA / GOSI for the renewed one — not a defect in the claim: the
+    # review is held for the reviewer, not rejected.
+    severity: warn
     source: { doc: SP-01-04-05-02, ref: step 6 }
