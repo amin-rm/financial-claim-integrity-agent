@@ -133,6 +133,30 @@ def plausible_identity_fields(fields: dict[str, str], *, file_name: str = "") ->
             del out[key]
     return out
 
+def refile_detection(det: DetectedAttachment) -> DetectedAttachment:
+    """A stored detection, its establishment numbers filed by format as a
+    fresh read's would be. Detections live on the claim from the upload on
+    and every later run reuses them — so a claim whose vendor file was
+    identified before the format filing (2026-09-04) still carried its
+    2025-format CR number (7…) as `cr_number`, and the format rule flagged a
+    perfectly good certificate on every re-run. Witness statuses follow
+    their values into the new slot; a dropped value loses its status."""
+    fields = plausible_identity_fields(det.fields, file_name=det.file_name)
+    if fields == det.fields:
+        return det
+    witness: dict[str, str] = {}
+    for key, status in det.witness.items():
+        value = det.fields.get(key)
+        slot = key if fields.get(key) == value else next((k for k, v in fields.items() if v == value and k not in det.witness), "")
+        if slot and fields.get(slot):
+            witness[slot] = status
+    return det.model_copy(update={"fields": fields, "witness": witness})
+
+
+def refile_detections(dets: list[DetectedAttachment]) -> list[DetectedAttachment]:
+    return [refile_detection(d) for d in dets]
+
+
 # Formats are NOT stable: Saudi certificates are redesigned almost every
 # year, and vendors file decades-old ones alongside current ones — so both
 # prompts teach identification by issuer + content, never by layout.

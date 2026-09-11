@@ -10,6 +10,7 @@ from __future__ import annotations
 from app.domain.models import Claim, InvoiceDoc, QrField, QrSummary, RunResult
 from app.domain.stages import STAGES
 from app.services import store
+from app.services.extraction.attachments import refile_detections
 from app.services.extractor import get_extractor
 from app.services.judge import get_judge
 from app.services.rules.engine import run_rulepack
@@ -115,6 +116,10 @@ def run_claim(claim: Claim, gate_ids: set[str] | None = None) -> RunResult:
     """Run the pipeline over all gates, or a subset (the guided step-by-step
     review runs gates cumulatively as each document arrives)."""
     claim = claim.model_copy(deep=True)
+    # The vendor-file detections are stored at upload time and reused by
+    # every run: settle their identifier slots by format first, so a
+    # detection made by an older reader is judged as a fresh one would be.
+    claim.documents.detected_attachments = refile_detections(claim.documents.detected_attachments)
     claim.documents = get_extractor().extract(claim)
     stages = sorted(STAGES, key=lambda s: s.order)
     if gate_ids is not None:

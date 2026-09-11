@@ -358,3 +358,27 @@ def test_identified_document_label_carries_its_type_and_file():
     assert out.ok is False
     assert "Zakat certificate — zakat.pdf p. 1 expired 2026-04-30" in out.detail_en
     assert out.evidence["vendor_file"] == [{"document": "zakat certificate", "file": "zakat.pdf", "page": 1, "expiry_date": "2026-04-30"}]
+
+
+def test_a_run_refiles_detections_stored_by_an_older_reader():
+    """A claim whose CR certificate was identified before the format filing
+    carries the 2025-format number as cr_number on its record; the run
+    settles the slot before the rules see it, so the format rule passes and
+    the identity cross-check compares it with the zakat certificate's
+    unified number instead of nothing."""
+    from app.domain.models import Claim, ClaimDocuments, DetectedAttachment
+    from app.services.pipeline import run_claim
+
+    claim = Claim(
+        id="VRM-T-REFILE", po_no="PO1", contract_value=100.0, origin="submitted",
+        documents=ClaimDocuments(detected_attachments=[
+            DetectedAttachment(file_name="cr.pdf", doc_key="commercial registration", page=1, fields={"cr_number": "7030999093"}),
+            DetectedAttachment(file_name="zakat.pdf", doc_key="zakat certificate", page=1, fields={"cr_number": "1010829113", "unified_number": "7030999093"}),
+        ]),
+    )
+    result = run_claim(claim, {"prefinance"})
+    findings = {f.rule_id: f for g in result.gates for f in g.findings}
+    assert findings["prefinance.identifier_format"].severity.value == "ok", findings["prefinance.identifier_format"].detail_en
+    assert findings["prefinance.identity_consistent"].severity.value == "ok", findings["prefinance.identity_consistent"].detail_en
+    cr = next(a for a in result.extracted.detected_attachments if a.doc_key == "commercial registration")
+    assert cr.fields == {"unified_number": "7030999093"}

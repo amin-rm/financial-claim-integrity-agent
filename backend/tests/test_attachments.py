@@ -5,7 +5,7 @@ must hold WITHOUT it: every upload comes back classified (filename heuristic),
 so the pre-finance flow never dies in a demo.
 """
 
-from app.services.extraction.attachments import classify_attachments, entries_from_raw, heuristic_doc_key
+from app.services.extraction.attachments import classify_attachments, entries_from_raw, heuristic_doc_key, refile_detection
 
 
 def test_heuristic_identifies_demo_vendor_files():
@@ -170,3 +170,29 @@ def test_nothing_recognized_parses_to_empty():
     assert entries_from_raw({"documents": [{"doc_key": "other", "page": 1}]}, "x.pdf") == []
     assert entries_from_raw({"doc_key": "other"}, "x.pdf") == []
     assert entries_from_raw("garbage", "x.pdf") == []
+
+
+def test_a_stored_detection_is_refiled_by_format_with_its_witness():
+    """VRM-900004 on the live server: the CR certificate was identified on
+    2026-09-02, before numbers were filed by format, so its 2025-format
+    number (7…) sat in cr_number and the format rule flagged it on every
+    re-run. Re-filing moves the value — and its witness status — to
+    unified_number; a detection already in shape is returned untouched."""
+    from app.domain.models import DetectedAttachment
+
+    old = DetectedAttachment(
+        file_name="سجل صناع (2).pdf", doc_key="commercial registration", page=1,
+        fields={"cr_number": "7030999093", "vendor_name_ar": "صناع القيمة", "issue_date": "2025-06-01"},
+        witness={"cr_number": "printed", "issue_date": "unconfirmed"},
+    )
+    new = refile_detection(old)
+    assert new.fields == {"unified_number": "7030999093", "vendor_name_ar": "صناع القيمة", "issue_date": "2025-06-01"}
+    assert new.witness == {"unified_number": "printed", "issue_date": "unconfirmed"}
+    assert old.fields["cr_number"] == "7030999093"  # the stored record is not mutated in place
+
+    fine = DetectedAttachment(file_name="zakat.pdf", doc_key="zakat certificate", fields={"cr_number": "1010829113"}, witness={"cr_number": "printed"})
+    assert refile_detection(fine) is fine
+
+    # a value of no official shape is dropped, and its witness with it
+    junk = DetectedAttachment(file_name="award.pdf", doc_key="award letter", fields={"cr_number": "11437"}, witness={"cr_number": "printed"})
+    assert refile_detection(junk).fields == {} and refile_detection(junk).witness == {}
