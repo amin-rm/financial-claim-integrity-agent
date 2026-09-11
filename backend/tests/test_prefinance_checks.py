@@ -136,6 +136,53 @@ def test_valid_certificates_pass():
     assert CHECKS["attachment_certificates_valid"](claim, {}).ok is True
 
 
+def test_the_newest_certificate_of_a_kind_is_the_one_judged():
+    """A vendor files this year's zakat certificate beside last year's:
+    the newest (by issue date, expiry as the proxy) is judged, the older
+    copy is listed as superseded in the evidence — not as expired."""
+    from app.domain.models import DetectedAttachment
+
+    old = DetectedAttachment(file_name="zakat-2025.pdf", doc_key="zakat certificate", fields={"issue_date": "2025-04-20", "expiry_date": "2026-04-30"})
+    new = DetectedAttachment(file_name="zakat-2026.pdf", doc_key="zakat certificate", fields={"issue_date": "2026-04-22", "expiry_date": "2027-04-30"})
+    claim = _claim([old, new, _att("gosi certificate", expiry_date="2026-12-01")], claim_date="2026-06-01")
+    out = CHECKS["attachment_certificates_valid"](claim, {})
+    assert out.ok is True, out.detail_en
+    assert [e["file"] for e in out.evidence["vendor_file"]] == ["zakat-2026.pdf", "gosi certificate.pdf"]
+    assert out.evidence["superseded"] == [{"document": "zakat certificate", "file": "zakat-2025.pdf", "page": 0, "dated": "2025-04-20", "expiry_date": "2026-04-30"}]
+    assert "superseded" in out.detail_en
+    # the order the files were picked in does not matter
+    assert CHECKS["attachment_certificates_valid"](_claim([new, old], claim_date="2026-06-01"), {}).ok is True
+
+    # no issue date printed: the later expiry is the newer certificate
+    old2 = DetectedAttachment(file_name="gosi-a.pdf", doc_key="gosi certificate", fields={"expiry_date": "2026-03-01"})
+    new2 = DetectedAttachment(file_name="gosi-b.pdf", doc_key="gosi certificate", fields={"expiry_date": "2026-09-01"})
+    assert CHECKS["attachment_certificates_valid"](_claim([old2, new2], claim_date="2026-06-01"), {}).ok is True
+
+    # the newest copy itself expired: still a failure, older copy still superseded
+    claim = _claim([old, new], claim_date="2027-06-01")
+    out = CHECKS["attachment_certificates_valid"](claim, {})
+    assert out.ok is False and "2027-04-30" in out.detail_en and "2026-04-30" not in out.detail_en.split("superseded")[0]
+
+
+def test_a_2025_format_cr_beside_the_old_regional_one_is_the_current_one():
+    """The new one-page CR prints an issue date and no expiry; the old
+    regional certificate beside it prints an expiry that has passed. The
+    new one is the current certificate (nothing to compare — no expiry),
+    the old one is superseded, and the package is not failed on it."""
+    from app.domain.models import DetectedAttachment
+
+    old = DetectedAttachment(file_name="cr-old.pdf", doc_key="commercial registration", fields={"cr_number": "1010829113", "issue_date": "2021-05-10", "expiry_date": "2025-05-09"})
+    new = DetectedAttachment(file_name="cr-new.pdf", doc_key="commercial registration", fields={"unified_number": "7030999093", "issue_date": "2025-06-01"})
+    out = CHECKS["attachment_certificates_valid"](_claim([old, new], claim_date="2026-06-01"), {})
+    assert out.ok is None  # nothing comparable on the current certificate
+    assert out.evidence is None or "cr-old.pdf" not in str(out.evidence.get("vendor_file"))
+
+    # with a dated zakat certificate beside them the check runs, and the old CR is not "expired"
+    out = CHECKS["attachment_certificates_valid"](_claim([old, new, _att("zakat certificate", expiry_date="2026-12-31")], claim_date="2026-06-01"), {})
+    assert out.ok is True, out.detail_en
+    assert [e["file"] for e in out.evidence["superseded"]] == ["cr-old.pdf"]
+
+
 def test_hijri_printed_expiry_is_left_to_the_human_eye():
     claim = _claim([_att("zakat certificate", expiry_date="1447-11-20")], claim_date="2026-06-01")
     assert CHECKS["attachment_certificates_valid"](claim, {}).ok is None

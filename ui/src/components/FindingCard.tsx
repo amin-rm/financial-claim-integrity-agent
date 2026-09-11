@@ -185,6 +185,8 @@ const EVIDENCE_LABELS: Record<string, { en: string; ar: string }> = {
   vendor_name_ar: { en: "Vendor name", ar: "اسم المنشأة" },
   expiry_date: { en: "Valid until", ar: "صالحة حتى" },
   as_of: { en: "Checked as of", ar: "بتاريخ" },
+  superseded: { en: "Older copies (superseded)", ar: "نسخ أقدم (حلّت محلها الأحدث)" },
+  dated: { en: "Dated", ar: "بتاريخ الإصدار" },
   // change orders (أوامر التغيير) and the amended contract
   change_orders: { en: "Change orders", ar: "أوامر التغيير" },
   co_no: { en: "Change order no.", ar: "رقم أمر التغيير" },

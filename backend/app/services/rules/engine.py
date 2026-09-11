@@ -2279,20 +2279,58 @@ def attachment_id_formats(claim: Claim, params: dict) -> CheckOutcome:
     )
 
 
+def _certificate_dated(a: DetectedAttachment) -> date | None:
+    """When a certificate was issued — the issue date, else the expiry as
+    a proxy (a later expiry is a later issue); None when neither parses
+    (Hijri-printed, or not printed at all)."""
+    for key in ("issue_date", "expiry_date"):
+        d = _parse_date(a.fields.get(key, ""))
+        if d is not None and d.year >= 1900:
+            return d
+    return None
+
+
+def newest_certificates(dets: list[DetectedAttachment], watch: list[str]) -> tuple[list[DetectedAttachment], list[DetectedAttachment]]:
+    """Of several certificates of one kind — the vendor files this year's
+    zakat certificate beside last year's, or a 2025-format CR beside the
+    old regional one — only the newest is the vendor's current certificate;
+    the others are superseded, not expired. Newest by issue date (expiry as
+    the proxy); an undated copy ranks below every dated one and, alone, is
+    the current one for want of better. Returns (current, superseded)."""
+    by_kind: dict[str, list[DetectedAttachment]] = {}
+    for a in dets:
+        if a.doc_key in watch:
+            by_kind.setdefault(a.doc_key, []).append(a)
+    current: list[DetectedAttachment] = []
+    superseded: list[DetectedAttachment] = []
+    for copies in by_kind.values():
+        ranked = sorted(copies, key=lambda a: _certificate_dated(a) or date.min, reverse=True)
+        current.append(ranked[0])
+        superseded.extend(ranked[1:])
+    return current, superseded
+
+
 @check("attachment_certificates_valid")
 def attachment_certificates_valid(claim: Claim, params: dict) -> CheckOutcome:
     """Zakat / GOSI / CR validity at the claim date — Finance acts on this
     package later, and an expired certificate bounces it. The comparison is
     date maths in code (the reader only lifts what is printed); an expiry
-    printed in Hijri is left to the human eye, never miscompared."""
+    printed in Hijri is left to the human eye, never miscompared. Several
+    certificates of one kind: the newest is judged, the older copies are
+    listed as superseded — a vendor filing this year's certificate beside
+    last year's has not filed an expired one."""
     watch = [str(d) for d in params.get("documents", ["commercial registration", "zakat certificate", "gosi certificate"])]
     ref = _parse_date(claim.claim_date) or date.today()
     expired: list[tuple[str, str, str, bool]] = []  # label_en, label_ar, iso, unconfirmed
     evidence: dict = {"as_of": ref.isoformat(), "vendor_file": []}
     seen = False
-    for a in claim.documents.detected_attachments:
-        if a.doc_key not in watch:
-            continue
+    current, superseded = newest_certificates(claim.documents.detected_attachments, watch)
+    for a in superseded:
+        dated = _certificate_dated(a)
+        evidence.setdefault("superseded", []).append(
+            _doc_entry(a, **({"dated": dated.isoformat()} if dated else {}), **({"expiry_date": a.fields["expiry_date"]} if a.fields.get("expiry_date") else {}))
+        )
+    for a in current:
         printed = a.fields.get("expiry_date", "")
         d = _parse_date(printed) if printed else None
         if d is None or d.year < 1900:  # not printed, unparseable, or Hijri-printed
@@ -2316,10 +2354,14 @@ def attachment_certificates_valid(claim: Claim, params: dict) -> CheckOutcome:
     unread_ar = " (لم تتأكد قراءة تاريخ الانتهاء من الصفحة — راجع الشهادة)" if soft else ""
     listing_en = "; ".join(f"{en} expired {iso}" for en, _, iso, _ in expired)
     listing_ar = "؛ ".join(f"{ar} منتهية منذ {iso}" for _, ar, iso, _ in expired)
+    older_en = older_ar = ""
+    if superseded:
+        older_en = " Older copies on file were superseded by the newest of their kind: " + "; ".join(f"{_att_label(a)[0]}" for a in superseded) + "."
+        older_ar = " نُسخ أقدم في الملف حلّت محلها الأحدث من نوعها: " + "؛ ".join(f"{_att_label(a)[1]}" for a in superseded) + "."
     return CheckOutcome(
         ok=ok,
-        detail_en=f"All certificates valid as of {ref.isoformat()}." if ok else f"{listing_en} — as of the claim date {ref.isoformat()}{unread_en}.",
-        detail_ar=f"جميع الشهادات سارية حتى {ref.isoformat()}." if ok else f"{listing_ar} — بتاريخ المطالبة {ref.isoformat()}{unread_ar}.",
+        detail_en=(f"All certificates valid as of {ref.isoformat()}." if ok else f"{listing_en} — as of the claim date {ref.isoformat()}{unread_en}.") + older_en,
+        detail_ar=(f"جميع الشهادات سارية حتى {ref.isoformat()}." if ok else f"{listing_ar} — بتاريخ المطالبة {ref.isoformat()}{unread_ar}.") + older_ar,
         evidence=evidence,
         severity_override=Severity.warn if soft else None,
     )
